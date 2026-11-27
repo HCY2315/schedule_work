@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: schedule-web
+  labels:
+    app: schedule-web
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  minReadySeconds: 3
+  progressDeadlineSeconds: 300
+  selector:
+    matchLabels:
+      app: schedule-web
+  template:
+    metadata:
+      labels:
+        app: schedule-web
+    spec:
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: web
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/workday/workday-server"]
+          env:
+            - { name: WORKDAY_HOST, value: "0.0.0.0" }
+            - { name: WORKDAY_PORT, value: "8686" }
+            - { name: WORKDAY_DB, value: "/data/data.db" }
+            - { name: WORKDAY_STATIC, value: "/opt/workday/static" }
+            - { name: TZ, value: "Asia/Shanghai" }
+          ports:
+            - { containerPort: 8686, name: http }
+          volumeMounts:
+            - { name: app, mountPath: /opt/workday, readOnly: true }
+            - { name: data, mountPath: /data }
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "3"]
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8686 }
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8686 }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests: { cpu: "20m", memory: "32Mi" }
+            limits: { cpu: "500m", memory: "256Mi" }
+      volumes:
+        - name: app
+          hostPath:
+            path: /home/chaoyue/workday-rs
+            type: Directory
+        - name: data
+          hostPath:
+            path: /var/lib/schedule-web
+            type: DirectoryOrCreate

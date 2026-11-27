@@ -184,6 +184,20 @@
 - **性能**：连接池复用 + 审计按日期范围快照；统计页新增 Top 10 总分图表。
 - **CI**：`ci.sh` / GitHub Actions 跑单测、服务端构建、前端与脚本语法检查。
 
+#### FR-27 请假 / 换班审批
+- 任何登录账号（含只读）都可提交申请；管理员/排班员审批。
+- **请假**通过后自动写入考勤，并列出当天需要顶班的班次。
+- **换班**通过后自动对调两人当天的排班（存在顶班关系时要求先撤销顶班）。
+- 申请状态：待审批 / 已通过 / 已拒绝 / 已撤销；审批记录带操作人。
+
+#### FR-28 排班约束（生成 + 手工）
+- 可配置：**最小休息小时**、**最大连续上班天数**、**每人每月班次上限**、**每月工时上限**（0=不限制）。
+- 作用于自动排班、手工指派、顶班；超出时给出明确原因。
+
+#### FR-29 ICS 订阅与月度报表
+- 任务/个人排班可生成 **ICS 订阅地址**（`?token=` 令牌），手机日历/Outlook 可直接订阅。
+- **月度报表 xlsx**：排班明细 / 统计 / 考勤 三个工作表。
+
 #### FR-26 多用户与角色（商业化基础）
 - **账号**：`users` 表，密码 **Argon2id** 哈希；用户名唯一。
 - **角色**：
@@ -297,7 +311,7 @@
 **说明**
 - `perm_ids` 以 JSON 字符串存储（如 `[1,2,3]`）。
 - `att_kinds` 是「考勤类型」的唯一运行期来源，`normal` 恒存在。
-- `settings` 用于运行期可调规则（`multi_shift`：允许多班次，默认 `1`；`show_disabled`：人员列表是否显示已停用者，默认 `0`；`cover_multi_shift`：顶班允许一人一天多班，默认 `0`；`avoid_repeat_slot`：同任务不连续两天同班次，默认 `1`；`admin_token`：写操作管理员口令，默认空=不鉴权；`webhook_url`：主动推送地址，默认空=关闭；`auto_backup`：每日自动备份，默认 `1`；`backup_keep`：备份保留份数，默认 `14`；`audit_keep`：操作日志保留条数，默认 `5000`；`weekend_mode`：`sat_sun`/`alt`/`none`；`weekend_days`：周末是周几（1=周一…7=周日，默认 `6,7`）；`alt_anchor`：大小周“小周”锚点周一；`weight_by_daytype`：是否按日期加权；`weekend_weight`/`holiday_weight`：周末/节假日系数；`holiday_source_url`：在线节假日源，支持 `{year}` 占位；`night_weight`：夜班系数（默认 1.0）；`night_start`/`night_end`：夜班时段（默认 22:00/06:00））。口令不会通过接口回显，只返回 `admin_token_set` 标记。**启动时会把缺失的默认键写入 `settings` 表**（`INSERT OR IGNORE`，绝不覆盖你已改动的值）。
+- `settings` 用于运行期可调规则（`multi_shift`：允许多班次，默认 `1`；`show_disabled`：人员列表是否显示已停用者，默认 `0`；`cover_multi_shift`：顶班允许一人一天多班，默认 `0`；`avoid_repeat_slot`：同任务不连续两天同班次，默认 `1`；`admin_token`：写操作管理员口令，默认空=不鉴权；`webhook_url`：主动推送地址，默认空=关闭；`auto_backup`：每日自动备份，默认 `1`；`backup_keep`：备份保留份数，默认 `14`；`audit_keep`：操作日志保留条数，默认 `5000`；`weekend_mode`：`sat_sun`/`alt`/`none`；`weekend_days`：周末是周几（1=周一…7=周日，默认 `6,7`）；`alt_anchor`：大小周“小周”锚点周一；`weight_by_daytype`：是否按日期加权；`weekend_weight`/`holiday_weight`：周末/节假日系数；`holiday_source_url`：在线节假日源，支持 `{year}` 占位；`night_weight`：夜班系数（默认 1.0）；`night_start`/`night_end`：夜班时段（默认 22:00/06:00）；`min_rest_hours`/`max_consecutive_days`/`max_month_shifts`/`max_month_hours`：排班约束（默认 0=不限制）；`ics_token`：ICS 订阅令牌）。口令不会通过接口回显，只返回 `admin_token_set` 标记。**启动时会把缺失的默认键写入 `settings` 表**（`INSERT OR IGNORE`，绝不覆盖你已改动的值）。
 - `persons.status` 为软删除标记；旧库在启动时由 `_migrate_persons_soft_delete` **幂等补列**（自动 `ALTER TABLE`），无需手工迁移。
 - 旧库中占位的权限（`A~E`）与类别（`一类~六类`）会在启动时由 `_migrate_rename_placeholders` **幂等改名**为真实名称（消防/电工/急救/驾驶/厨师、管理岗~外包岗）；若目标名称已存在则跳过，不会产生重名。
 - 考勤类型占位名 `A事/B事` 由 `_migrate_att_kind_labels` 在启动时**幂等改名**为 `事假/病假`（仅当旧名存在）。
@@ -324,6 +338,15 @@ REST，JSON 收发。基址 `http://127.0.0.1:8686`。
 | GET | `/api/me` | 当前身份（`mode/username/role/users/configured`） |
 | POST | `/api/setup` | 首次初始化管理员（仅当无用户且无旧口令） |
 | GET/POST | `/api/users` | 用户列表 / 新增用户（仅管理员） |
+| GET | `/api/persons` | 全部在用人员（跨名单，用于申请选择） |
+| GET/POST | `/api/requests` | 申请列表（`?status=`）/ 提交请假或换班 |
+| POST | `/api/requests/{id}/approve` | 审批通过（请假写考勤 / 换班对调排班） |
+| POST | `/api/requests/{id}/reject` | 审批拒绝 |
+| POST | `/api/requests/{id}/cancel` | 撤销待审批申请 |
+| POST | `/api/ics/token` | 获取/生成 ICS 订阅令牌（管理员/排班员） |
+| GET | `/api/tasks/{id}/calendar.ics` | 任务排班 ICS（`?token=&from=&to=`） |
+| GET | `/api/persons/{id}/calendar.ics` | 个人排班 ICS |
+| GET | `/api/reports/monthly` | 月度报表 xlsx（`?year=&month=`，管理员/排班员） |
 | PUT/DELETE | `/api/users/{id}` | 修改角色/启停/重置密码 / 停用（仅管理员） |
 | GET | `/api/calendar` | 日历（`?year=Y[&month=M]`，含每天类型/名称/来源与规则设置） |
 | PUT/DELETE | `/api/calendar/{date}` | 设置某天类型 / 恢复默认 |
@@ -519,18 +542,22 @@ BASE=http://127.0.0.1:8969 node ~/workday-e2e/phase23_ui.js
 BASE=http://127.0.0.1:8986 node ~/workday-e2e/wizard_ui.js
 # 13) 多用户/角色/只读/审计操作人回归（14 项，需放在最后跑）
 BASE=http://127.0.0.1:8999 node ~/workday-e2e/auth_ui.js
+# 14) 请假/换班审批 + ICS + 月报回归（9 项）
+BASE=http://127.0.0.1:9041 node ~/workday-e2e/requests_ui.js
 # 14) 运维增强回归（12 项：推送记录、还原确认、导出、场景撤销、图表、移动端日历）
 BASE=http://127.0.0.1:9014 node ~/workday-e2e/ops_ui.js
 ```
 
-- **Rust 测试（共 67 项）**：`cd rust && cargo test -p workday-core -p workday-server`
+- **Rust 测试（共 76 项）**：`cd rust && cargo test -p workday-core -p workday-server`
   - 单元测试 42：时间/重叠/权限/生成/增量/顶班/冲突/备份/审计撤销/日历规则/停排策略/轮转/特殊时段/加强岗/班次轮换
   - 场景矩阵 7：停排模式、四班三运转覆盖与连续班次、固定班别、加强岗/特殊时段、人手不足、请假排除、加权公平
   - 算法边界 11：闰年/月边界、调休上班、多班次开关、不连续同班次、权限过滤、特殊时段优先级、重复生成一致性、日期加权、停用人员、岗位不足、单人轮转
   - 数据完整性 5：自检干净库、注入腐败检出、悬空顶班修复、删除任务级联、全量导出无口令
   - 备份还原 1：备份→改数据→还原→损坏备份拒绝
-  - HTTP 契约 1：健康/404/参数校验/鉴权/下载保护/还原二次确认/Webhook 合并/限速
-- 对拍结果：读 16 + 写 19 + 语义 36 = **71 项 0 差异**；浏览器回归 **39 + 7 + 13 + 7 + 5 + 6 + 9 + 10 + 12 + 16 + 12 + 12 + 5 + 14 项全过**。
+  - HTTP 契约 1：健康/404/参数校验/鉴权/下载保护/还原二次确认/Webhook 合并/限速/申请与报表权限
+  - 排班约束 5：最小休息、最大连续、月班次/工时上限、手工指派约束
+  - 申请/ICS/月报 4：请假写考勤、换班对调、撤销拒绝、ICS 与 xlsx 结构
+- 对拍结果：读 16 + 写 19 + 语义 36 = **71 项 0 差异**；浏览器回归 **39 + 7 + 13 + 7 + 6 + 9 + 10 + 12 + 16 + 12 + 12 + 5 + 9 + 14 = 171 项全过**。
 
 > 需要 Python 版做对照时：`git checkout HEAD -- server.py scheduler.py db.py` 即可临时恢复。
 

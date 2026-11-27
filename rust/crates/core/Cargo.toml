@@ -13,6 +13,8 @@ calamine.workspace = true
 encoding_rs.workspace = true
 rust_xlsxwriter.workspace = true
 ureq.workspace = true
+argon2.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true

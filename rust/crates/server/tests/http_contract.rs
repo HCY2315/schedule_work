@@ -49,7 +49,7 @@ fn with_headers<B>(
 ) -> ureq::RequestBuilder<B> {
     let mut r = r;
     if let Some(t) = token {
-        r = r.header("X-Admin-Token", t);
+        r = r.header("X-Admin-Token", t).header("X-Session-Token", t);
     }
     if let Some(x) = reauth {
         r = r.header("X-Reauth-Token", x);
@@ -257,7 +257,119 @@ fn http_contract_end_to_end() {
     assert!(v["tables"]["persons"].is_array());
     println!("  全量导出: OK");
 
-    // 7) 口令限速（最后执行）
+    // 7) 多用户/角色/审计操作人
+    let (c, _) = call(
+        &base,
+        "PUT",
+        "/api/settings",
+        Some(&json!({ "admin_token": "" })),
+        Some(token),
+        None,
+    );
+    assert_eq!(c, 200, "清除旧口令");
+    let (c, s) = call(
+        &base,
+        "POST",
+        "/api/setup",
+        Some(&json!({ "username": "admin", "password": "Admin@123" })),
+        None,
+        None,
+    );
+    assert_eq!(c, 200, "初始化管理员: {:?}", s);
+    let adm = s["token"].as_str().unwrap().to_string();
+    let (c, _) = call(
+        &base,
+        "POST",
+        "/api/users",
+        Some(&json!({ "username": "sched", "password": "Sched@123", "role": "scheduler" })),
+        Some(&adm),
+        None,
+    );
+    assert_eq!(c, 200);
+    let (c, _) = call(
+        &base,
+        "POST",
+        "/api/users",
+        Some(&json!({ "username": "view", "password": "View@123", "role": "viewer" })),
+        Some(&adm),
+        None,
+    );
+    assert_eq!(c, 200);
+    let (_, s) = call(
+        &base,
+        "POST",
+        "/api/login",
+        Some(&json!({ "username": "sched", "password": "Sched@123" })),
+        None,
+        None,
+    );
+    let sch = s["token"].as_str().unwrap().to_string();
+    let (_, s) = call(
+        &base,
+        "POST",
+        "/api/login",
+        Some(&json!({ "username": "view", "password": "View@123" })),
+        None,
+        None,
+    );
+    let vw = s["token"].as_str().unwrap().to_string();
+    // 排班员：可排班、不可改设置/用户
+    let (c, _) = call(
+        &base,
+        "PUT",
+        "/api/settings",
+        Some(&json!({ "multi_shift": "1" })),
+        Some(&sch),
+        None,
+    );
+    assert_eq!(c, 403, "排班员不应能改设置");
+    let (c, b) = call(
+        &base,
+        "POST",
+        "/api/rosters",
+        Some(&json!({ "name": "sched-roster" })),
+        Some(&sch),
+        None,
+    );
+    assert_eq!(c, 200, "排班员应能建名单");
+    let rid = b["id"].as_i64().unwrap();
+    let (c, _) = call(
+        &base,
+        "PUT",
+        &format!("/api/rosters/{}", rid),
+        Some(&json!({ "name": "sched-renamed" })),
+        Some(&sch),
+        None,
+    );
+    assert_eq!(c, 200);
+    let (c, _) = call(&base, "GET", "/api/users", None, Some(&sch), None);
+    assert_eq!(c, 403, "排班员不应能看用户列表");
+    // 只读：可读不可写
+    let (c, _) = call(&base, "GET", "/api/tasks", None, Some(&vw), None);
+    assert_eq!(c, 200);
+    let (c, _) = call(
+        &base,
+        "POST",
+        "/api/rosters",
+        Some(&json!({ "name": "viewer-x" })),
+        Some(&vw),
+        None,
+    );
+    assert_eq!(c, 403, "只读账号不应能写");
+    // 审计操作人
+    let (c, a) = call(&base, "GET", "/api/audit?limit=5", None, Some(&adm), None);
+    assert_eq!(c, 200);
+    let actor = a
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["action"].as_str() == Some("重命名名单"))
+        .map(|x| x["actor"].as_str().unwrap_or(""))
+        .unwrap_or("");
+    assert_eq!(actor, "sched", "审计应记录操作人: {:?}", a);
+    println!("  多用户/角色/审计操作人: OK");
+
+    // 8) 口令限速（最后执行）
     let mut last = 0;
     for _ in 0..10 {
         let (c, _) = call(

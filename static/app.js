@@ -1,12 +1,13 @@
 'use strict';
 
 /* =========================================================================
- * 演示模式（仅用于展示/演示，正式上线请把 DEMO_ADMIN_TOKEN 置空！）
- *  - DEMO_ADMIN_TOKEN：登录框默认填入的口令，必须与后端 settings.admin_token 一致
- *  - DEMO_AUTO_LOGIN：打开页面时自动用该口令登录（true 会跳过"只读演示"）
- *  - DEMO_SHOW_HINT：登录框显示"演示口令已预填"提示
+ * 演示模式（仅用于展示/演示，正式上线请把 DEMO_PASSWORD 置空！）
+ *  - DEMO_USERNAME / DEMO_PASSWORD：登录框默认填入的账号（需与后端用户一致）
+ *  - DEMO_AUTO_LOGIN：打开页面时自动登录（true 会跳过"只读演示"）
+ *  - DEMO_SHOW_HINT：登录框显示"演示账号已预填"提示
  * ========================================================================= */
-const DEMO_ADMIN_TOKEN = 'Wk@2026#D3m0!xQ';
+const DEMO_USERNAME = 'admin';
+const DEMO_PASSWORD = 'Wk@2026#D3m0!xQ';
 const DEMO_AUTO_LOGIN = false;
 const DEMO_SHOW_HINT = true;
 
@@ -56,10 +57,29 @@ function dlBackup(name) { dl('/api/backups/' + encodeURIComponent(name), name); 
 function downloadCurrentBackup() { dl('/api/backup/download', 'data.db'); }
 
 let loginPromise = null;
+function roleLabel(r) {
+  return ({ admin: '管理员', scheduler: '排班员', viewer: '只读' })[r] || r || '只读';
+}
+function currentRole() {
+  return (state.me && state.me.role) || state.auth || 'viewer';
+}
 function requireEditable(retry) {
-  if (state.auth === 'admin') return true;
-  if (((state.meta.settings || {}).admin_token_set || '0') !== '1') return true;
-  openLogin('修改内容需要管理员登录').then(function (ok) {
+  const role = currentRole();
+  if (role === 'admin' || role === 'scheduler') return true;
+  if (state.me && state.me.mode === 'user') {
+    toast('当前账号为只读，不能修改', true);
+    return false;
+  }
+  openLogin('修改内容需要登录').then(function (ok) {
+    if (ok && typeof retry === 'function') retry();
+  });
+  return false;
+}
+function requireAdmin(retry) {
+  const role = currentRole();
+  if (role === 'admin') return true;
+  if (role === 'scheduler') { toast('该操作需要管理员权限', true); return false; }
+  openLogin('该操作需要管理员登录').then(function (ok) {
     if (ok && typeof retry === 'function') retry();
   });
   return false;
@@ -71,99 +91,171 @@ function setAuth(a) {
 function updateAuthUI() {
   const bar = $('#auth-bar');
   if (!bar) return;
-  const set = ((state.meta.settings || {}).admin_token_set || '0') === '1';
-  if (!set) {
-    bar.style.display = 'none';
-    bar.innerHTML = '';
+  const me = state.me || {};
+  if (me.mode === 'open') {
+    bar.style.display = 'flex';
+    bar.className = 'auth-bar viewer';
+    bar.innerHTML = '<span>⚠ 尚未设置管理员账号：任何人均可修改</span><span class="spacer"></span>' +
+      '<button class="btn small primary" onclick="openSetup()">创建管理员</button>';
     document.body.classList.remove('readonly');
     return;
   }
-  bar.style.display = 'flex';
-  if (state.auth === 'admin') {
-    bar.className = 'auth-bar admin';
-    bar.innerHTML = '<span>✅ 管理员模式：可修改内容</span><span class="spacer"></span>' +
-      '<button class="btn small" onclick="logout()">退出登录</button>';
-    document.body.classList.remove('readonly');
-  } else {
-    bar.className = 'auth-bar viewer';
-    bar.innerHTML = '<span>🔒 只读模式：可查看全部内容，修改需管理员登录</span><span class="spacer"></span>' +
-      '<button class="btn small primary" onclick="openLogin()">管理员登录</button>';
-    document.body.classList.add('readonly');
+  if (me.mode === 'user') {
+    bar.style.display = 'flex';
+    bar.className = 'auth-bar ' + (me.role === 'admin' ? 'admin' : 'viewer');
+    bar.innerHTML = '<span>' + (me.role === 'admin' ? '✅ ' : '') + roleLabel(me.role) + ' · ' + esc(me.username) +
+      '</span><span class="spacer"></span><button class="btn small" onclick="logout()">退出登录</button>';
+    document.body.classList.toggle('readonly', me.role === 'viewer');
+    return;
   }
+  bar.style.display = 'flex';
+  bar.className = 'auth-bar viewer';
+  bar.innerHTML = '<span>🔒 只读模式：可查看全部内容，修改需登录</span><span class="spacer"></span>' +
+    '<button class="btn small primary" onclick="openLogin()">登录</button>' +
+    (me.mode === 'open' ? '<button class="btn small" onclick="openSetup()">创建管理员</button>' : '');
+  document.body.classList.add('readonly');
 }
 function openLogin(reason) {
   if (loginPromise) return loginPromise;
+  if (state.me && state.me.mode === 'open') {
+    openSetup(reason);
+    return Promise.resolve(false);
+  }
   loginPromise = new Promise(function (resolve) {
-    openModal('管理员登录',
-      '<div class="muted">' + esc(reason || '修改内容需要管理员口令') + '</div>' +
-      '<div class="form-row" style="margin-top:12px"><label style="min-width:60px">口令</label>' +
-      '<input type="password" id="login-token" value="' + esc(DEMO_ADMIN_TOKEN) + '" style="min-width:240px" autocomplete="current-password" ' +
+    openModal('登录',
+      '<div class="muted">' + esc(reason || '修改内容需要登录') + '</div>' +
+      '<div class="form-row" style="margin-top:12px"><label style="min-width:70px">用户名</label>' +
+      '<input id="login-user" value="' + esc(DEMO_USERNAME) + '" style="min-width:220px" autocomplete="username"></div>' +
+      '<div class="form-row"><label style="min-width:70px">密码</label>' +
+      '<input type="password" id="login-pass" value="' + esc(DEMO_PASSWORD) + '" style="min-width:220px" autocomplete="current-password" ' +
       'onkeydown="if(event.key===\'Enter\')submitLogin()"></div>' +
-      (DEMO_ADMIN_TOKEN && DEMO_SHOW_HINT ? '<div class="muted">演示模式：口令已预填，可直接登录</div>' : '') +
+      (DEMO_PASSWORD && DEMO_SHOW_HINT ? '<div class="muted">演示账号已预填，可直接登录</div>' : '') +
       '<div class="m-foot"><button class="btn" onclick="cancelLogin()">取消</button>' +
       '<button class="btn primary" onclick="submitLogin()">登录</button></div>');
-    setTimeout(function () { const el = $('#login-token'); if (el) el.focus(); }, 50);
+    setTimeout(function () { const el = $('#login-user'); if (el) el.focus(); }, 50);
     state._loginResolve = resolve;
   });
   return loginPromise;
+}
+function openSetup(reason) {
+  if (loginPromise) return loginPromise;
+  loginPromise = new Promise(function (resolve) {
+    openModal('创建管理员账号',
+      '<div class="muted">' + esc(reason || '首次使用：创建管理员账号后即可修改内容') + '</div>' +
+      '<div class="form-row" style="margin-top:12px"><label style="min-width:70px">用户名</label>' +
+      '<input id="setup-user" value="admin" style="min-width:220px" autocomplete="username"></div>' +
+      '<div class="form-row"><label style="min-width:70px">密码</label>' +
+      '<input type="password" id="setup-pass" value="' + esc(DEMO_PASSWORD) + '" style="min-width:220px" autocomplete="new-password"></div>' +
+      '<div class="muted">密码至少 6 位；创建后该账号为管理员。</div>' +
+      '<div class="m-foot"><button class="btn" onclick="cancelLogin()">取消</button>' +
+      '<button class="btn primary" onclick="submitSetup()">创建并登录</button></div>');
+    setTimeout(function () { const el = $('#setup-user'); if (el) el.focus(); }, 50);
+    state._loginResolve = resolve;
+  });
+  return loginPromise;
+}
+function finishLogin(data) {
+  saveSession(data.token);
+  state.me = {
+    mode: 'user', username: data.username, role: data.role,
+    users: (state.me && state.me.users) || 1, configured: true,
+  };
+  setAuth(data.role);
+  closeModal();
+  if (state._loginResolve) { const f = state._loginResolve; state._loginResolve = null; f(true); }
+  loginPromise = null;
+  toast('已登录：' + data.username + '（' + roleLabel(data.role) + '）');
+  renderTab(currentTab);
+}
+async function submitLogin() {
+  const u = (($('#login-user') || {}).value || '').trim();
+  const p = (($('#login-pass') || {}).value || '');
+  if (!u || !p) { toast('请输入用户名和密码', true); return; }
+  try {
+    const r = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: u, password: p }),
+    });
+    const data = await r.json().catch(function () { return {}; });
+    if (!r.ok) { toast(data.error || '用户名或密码不正确', true); return; }
+    finishLogin(data);
+  } catch (e) { toast(e.message, true); }
+}
+async function submitSetup() {
+  const u = (($('#setup-user') || {}).value || '').trim();
+  const p = (($('#setup-pass') || {}).value || '');
+  if (!u || p.length < 6) { toast('用户名必填，密码至少 6 位', true); return; }
+  try {
+    const r = await fetch('/api/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: u, password: p }),
+    });
+    const data = await r.json().catch(function () { return {}; });
+    if (!r.ok) { toast(data.error || '创建失败', true); return; }
+    finishLogin(data);
+  } catch (e) { toast(e.message, true); }
 }
 function cancelLogin() {
   closeModal();
   if (state._loginResolve) { const f = state._loginResolve; state._loginResolve = null; f(false); }
   loginPromise = null;
 }
-async function submitLogin() {
-  const v = (($('#login-token') || {}).value || '').trim();
-  if (!v) { toast('请输入口令', true); return; }
+async function logout() {
   try {
-    const r = await fetch('/api/auth/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': v },
-      body: '{}',
-    });
-    if (!r.ok) { toast('口令不正确', true); return; }
-    saveAdminToken(v);
-    setAuth('admin');
-    closeModal();
-    if (state._loginResolve) { const f = state._loginResolve; state._loginResolve = null; f(true); }
-    loginPromise = null;
-    toast('已登录管理员');
-    renderTab(currentTab);
-  } catch (e) { toast(e.message, true); }
-}
-function logout() {
+    await fetch('/api/logout', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }) });
+  } catch (e) { /* ignore */ }
+  saveSession('');
   saveAdminToken('');
+  state.me = { mode: 'anonymous', username: '', role: 'viewer', users: 1, configured: true };
   setAuth('viewer');
-  toast('已退出登录（只读）');
+  toast('已退出登录');
   renderTab(currentTab);
 }
 async function initAuth() {
-  const set = ((state.meta.settings || {}).admin_token_set || '0') === '1';
-  if (!set) { setAuth('admin'); return; }
-  let tk = adminToken();
-  if (!tk && DEMO_AUTO_LOGIN && DEMO_ADMIN_TOKEN) {
-    try {
-      const r = await fetch('/api/auth/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': DEMO_ADMIN_TOKEN },
-        body: '{}',
-      });
-      if (r.ok) { saveAdminToken(DEMO_ADMIN_TOKEN); tk = DEMO_ADMIN_TOKEN; }
-    } catch (e) { /* ignore */ }
-  }
-  if (!tk) { setAuth('viewer'); return; }
   try {
-    const r = await fetch('/api/auth/verify', {
+    // 旧版的共享访问口令不再用于页面登录（仍保留给脚本/兼容）
+    saveAdminToken('');
+    const me = await get('/api/me');
+    state.me = me;
+    if (me.mode === 'user') { setAuth(me.role); return; }
+    if (me.mode === 'open') {
+      setAuth('admin');
+      if (DEMO_AUTO_LOGIN && DEMO_USERNAME && DEMO_PASSWORD) { await demoLogin(); }
+      return;
+    }
+    setAuth('viewer');
+    if (DEMO_AUTO_LOGIN && DEMO_USERNAME && DEMO_PASSWORD) { await demoLogin(); }
+  } catch (e) {
+    state.me = { mode: 'anonymous', role: 'viewer', users: 0, configured: false };
+    setAuth('viewer');
+  }
+}
+async function demoLogin() {
+  try {
+    const r = await fetch('/api/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': tk },
-      body: '{}',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: DEMO_USERNAME, password: DEMO_PASSWORD }),
     });
-    if (r.ok) { setAuth('admin'); return; }
+    if (!r.ok) return;
+    const data = await r.json();
+    saveSession(data.token);
+    state.me = { mode: 'user', username: data.username, role: data.role, users: 1, configured: true };
+    setAuth(data.role);
   } catch (e) { /* ignore */ }
-  saveAdminToken('');
-  setAuth('viewer');
 }
 
+function sessionToken() {
+  try { return localStorage.getItem('workday_session') || ''; } catch (e) { return ''; }
+}
+function saveSession(t) {
+  try {
+    if (t) localStorage.setItem('workday_session', t);
+    else localStorage.removeItem('workday_session');
+  } catch (e) { /* ignore */ }
+}
 function adminToken() {
   try { return localStorage.getItem('workday_admin_token') || ''; } catch (e) { return ''; }
 }
@@ -175,6 +267,8 @@ function saveAdminToken(t) {
 }
 function authHeaders(extra) {
   const h = extra || {};
+  const st = sessionToken();
+  if (st) h['X-Session-Token'] = st;
   const tk = adminToken();
   if (tk) h['X-Admin-Token'] = tk;
   return h;
@@ -1965,6 +2059,15 @@ function cycleTheme() {
 }
 function renderSettings() {
   const el = $('#tab-settings');
+  const role = currentRole();
+  if (role !== 'admin') {
+    el.innerHTML = '<div class="toolbar"><h3>设置</h3></div>' +
+      '<div class="card"><h3>当前权限：' + roleLabel(role) + '</h3>' +
+      '<div class="muted">系统设置仅管理员可修改；排班、考勤、日历等操作请到对应页面。</div>' +
+      '<div class="muted" id="version-info" style="margin-top:8px"></div></div>';
+    loadVersion();
+    return;
+  }
   const wMode = (state.meta.settings || {}).weekend_mode || 'sat_sun';
   const wDays = (state.meta.settings || {}).weekend_days || '6,7';
   const altAnchor = (state.meta.settings || {}).alt_anchor || '2026-01-05';
@@ -2060,6 +2163,14 @@ function renderSettings() {
     (tokSet ? '<button class="btn" onclick="clearAdminToken()">清除口令</button>' : '') +
     '</div>' +
     '<div class="muted" style="margin-top:8px">当前状态：' + (tokSet ? '<b style="color:var(--ok,#2e7d32)">已启用</b>' : '未启用') + '　·　导出 Excel / 下载备份为只读下载，不受口令限制。</div></div>';
+  h += '<div class="card"><h3>用户管理</h3>' +
+    '<div class="muted">管理员可创建账号：<b>排班员</b>可排班/考勤/日历；<b>只读</b>仅查看。</div>' +
+    '<div class="row-inline" style="margin-top:10px">' +
+    '<input id="nu-name" placeholder="用户名" style="width:130px">' +
+    '<input id="nu-pass" type="password" placeholder="密码≥6位" style="width:150px">' +
+    '<select id="nu-role"><option value="scheduler">排班员</option><option value="admin">管理员</option><option value="viewer">只读</option></select>' +
+    '<button class="btn primary" onclick="addUser()">新增用户</button></div>' +
+    '<div id="user-list" style="margin-top:10px"><span class="muted">加载中…</span></div></div>';
   const hookUrl = (state.meta.settings || {}).webhook_url || '';
   const autoBk = ((state.meta.settings || {}).auto_backup || '1') === '1';
   const keepN = String((state.meta.settings || {}).backup_keep || '14');
@@ -2116,6 +2227,7 @@ function renderSettings() {
   loadVersion();
   loadHookLogs();
   loadScenarioHistory();
+  loadUsers();
 }
 async function loadVersion() {
   const box = $('#version-info');
@@ -2405,6 +2517,7 @@ async function loadCalendar() {
   }
 }
 async function saveCalSetting(key, val) {
+  if (!requireAdmin(function () { saveCalSetting(key, val); })) return;
   try {
     const body = {}; body[key] = String(val);
     await put('/api/settings', body);
@@ -2482,13 +2595,14 @@ async function loadAuditList() {
   try {
     const items = await get('/api/audit?limit=10');
     if (!items.length) { box.innerHTML = '<span class="muted">暂无操作记录</span>'; return; }
-    box.innerHTML = '<table class="mini"><thead><tr><th>时间</th><th>操作</th><th>详情</th><th>变更</th><th>撤销</th></tr></thead><tbody>' +
+    box.innerHTML = '<table class="mini"><thead><tr><th>时间</th><th>操作人</th><th>操作</th><th>详情</th><th>变更</th><th>撤销</th></tr></thead><tbody>' +
       items.map(function (it) {
         const cnt = [];
         if (it.inserted) cnt.push('+' + it.inserted);
         if (it.deleted) cnt.push('-' + it.deleted);
         if (it.updated) cnt.push('~' + it.updated);
         return '<tr' + (it.undone ? ' style="opacity:.5"' : '') + '><td>' + esc(it.ts) + '</td>' +
+          '<td>' + esc(it.actor || '-') + '</td>' +
           '<td>' + esc(it.action) + '</td><td>' + esc(it.label) + '</td><td>' + esc(cnt.join(' ')) + '</td>' +
           '<td>' + (it.undone ? '<span class="muted">已撤销</span>'
             : '<a class="link" href="javascript:void 0" onclick="undoAudit(' + it.id + ')">撤销</a>') + '</td></tr>';
@@ -2526,6 +2640,53 @@ async function refreshAfterUndo() {
   if (tab === 'stats') { renderStats(); return; }
 }
 
+async function loadUsers() {
+  const box = $('#user-list');
+  if (!box) return;
+  try {
+    const us = await get('/api/users');
+    if (!us.length) { box.innerHTML = '<span class="muted">暂无用户</span>'; return; }
+    box.innerHTML = '<table class="mini"><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>最近登录</th><th>操作</th></tr></thead><tbody>' +
+      us.map(function (u) {
+        const roleSel = '<select onchange="setUserRole(' + u.id + ',this.value)">' +
+          [['admin', '管理员'], ['scheduler', '排班员'], ['viewer', '只读']].map(function (r) {
+            return '<option value="' + r[0] + '"' + (u.role === r[0] ? ' selected' : '') + '>' + r[1] + '</option>';
+          }).join('') + '</select>';
+        return '<tr><td>' + esc(u.username) + '</td><td>' + roleSel + '</td>' +
+          '<td>' + (u.active ? '<span style="color:#2e7d32">启用</span>' : '<span class="muted">停用</span>') + '</td>' +
+          '<td>' + esc(u.last_login || '-') + '</td>' +
+          '<td><a class="link" href="javascript:void 0" onclick="resetUserPass(' + u.id + ')">重置密码</a> ' +
+          '<a class="link" href="javascript:void 0" onclick="toggleUserActive(' + u.id + ',' + (u.active ? 'false' : 'true') + ')">' +
+          (u.active ? '停用' : '启用') + '</a></td></tr>';
+      }).join('') + '</tbody></table>';
+  } catch (e) { box.innerHTML = '<span class="muted">读取失败：' + esc(e.message) + '</span>'; }
+}
+async function addUser() {
+  const name = (($('#nu-name') || {}).value || '').trim();
+  const pass = (($('#nu-pass') || {}).value || '');
+  const role = ($('#nu-role') || {}).value || 'scheduler';
+  if (!name || pass.length < 6) { toast('用户名必填，密码至少 6 位', true); return; }
+  try {
+    await post('/api/users', { username: name, password: pass, role: role });
+    toast('已创建用户：' + name);
+    loadUsers();
+  } catch (e) { toast(e.message, true); }
+}
+async function setUserRole(id, role) {
+  try { await put('/api/users/' + id, { role: role }); toast('角色已更新'); loadUsers(); }
+  catch (e) { toast(e.message, true); loadUsers(); }
+}
+async function toggleUserActive(id, active) {
+  try { await put('/api/users/' + id, { active: active }); toast(active ? '已启用' : '已停用'); loadUsers(); }
+  catch (e) { toast(e.message, true); loadUsers(); }
+}
+async function resetUserPass(id) {
+  const p = window.prompt('输入新密码（至少 6 位）：');
+  if (!p) return;
+  try { await put('/api/users/' + id, { password: p }); toast('密码已重置，该用户需重新登录'); loadUsers(); }
+  catch (e) { toast(e.message, true); }
+}
+
 async function loadHookLogs() {
   const box = $('#hook-logs');
   if (!box) return;
@@ -2550,6 +2711,7 @@ async function loadScenarioHistory() {
   } catch (e) { el.textContent = ''; }
 }
 async function revertScenario() {
+  if (!requireAdmin(revertScenario)) return;
   if (!confirm('恢复上次场景应用前的周末规则、系数与各排班表的停排/轮转？')) return;
   try {
     const r = await post('/api/scenario/revert', {});
@@ -2559,7 +2721,7 @@ async function revertScenario() {
   } catch (e) { toast(e.message, true); }
 }
 function restoreBackup(name) {
-  if (!requireEditable(function () { restoreBackup(name); })) return;
+  if (!requireAdmin(function () { restoreBackup(name); })) return;
   const tokSet = ((state.meta.settings || {}).admin_token_set || '0') === '1';
   openModal('还原备份（危险操作）',
     '<div class="warn-box">将用备份覆盖当前<b>全部数据</b>；系统会先自动备份当前数据。<br>' +

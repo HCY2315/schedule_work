@@ -150,6 +150,22 @@ CREATE TABLE IF NOT EXISTS scenarios(
     config TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'viewer',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    last_login TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions(
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS webhook_log(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
@@ -199,6 +215,8 @@ CREATE INDEX IF NOT EXISTS idx_persons_status  ON persons(status);
 CREATE INDEX IF NOT EXISTS idx_audit_ts       ON audit(id);
 CREATE INDEX IF NOT EXISTS idx_periods_task   ON staffing_periods(task_id, start_date);
 CREATE INDEX IF NOT EXISTS idx_hooklog_id     ON webhook_log(id);
+CREATE INDEX IF NOT EXISTS idx_sessions_user  ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_exp   ON sessions(expires_at);
 ";
 
 pub const CACHE_TTL: Duration = Duration::from_secs(2);
@@ -283,9 +301,12 @@ pub fn init_conn(conn: &Connection) -> SqlResult<()> {
     ensure_column(conn, "tasks", "rotation_anchor", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "tasks", "rotation_groups", "INTEGER NOT NULL DEFAULT 4")?;
     ensure_column(conn, "positions", "only_days", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "audit", "actor", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "audit", "ip", "TEXT NOT NULL DEFAULT ''")?;
     seed(conn)?;
     seed_settings(conn)?;
     let _ = crate::calendar::seed_bundled(conn);
+    let _ = crate::auth::seed_from_legacy_token(conn);
     Ok(())
 }
 

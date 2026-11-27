@@ -194,10 +194,18 @@ fn json_to_sql(v: &Value) -> rusqlite::types::Value {
     }
 }
 
+/// 请求完成后补充操作人/IP（由服务端中间件调用）。
+pub fn set_actor(conn: &Connection, id: i64, actor: &str, ip: &str) {
+    let _ = conn.execute(
+        "UPDATE audit SET actor=?1, ip=?2 WHERE id=?3",
+        params![actor, ip, id],
+    );
+}
+
 pub fn list(conn: &Connection, limit: i64) -> Result<Value, String> {
     let mut st = conn
         .prepare(
-            "SELECT id, ts, action, label, changes, undone FROM audit ORDER BY id DESC LIMIT ?1",
+            "SELECT id, ts, action, label, changes, undone, actor, ip FROM audit ORDER BY id DESC LIMIT ?1",
         )
         .map_err(|e| e.to_string())?;
     let limit = limit.clamp(1, 200);
@@ -221,6 +229,8 @@ pub fn list(conn: &Connection, limit: i64) -> Result<Value, String> {
                 "action": r.get::<_, String>(2)?,
                 "label": r.get::<_, String>(3)?,
                 "undone": r.get::<_, i64>(5)? != 0,
+                "actor": r.get::<_, String>(6)?,
+                "ip": r.get::<_, String>(7)?,
                 "inserted": ins,
                 "deleted": del,
                 "updated": upd,

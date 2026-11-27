@@ -1,0 +1,282 @@
+//! HTTP 契约测试：健康、404、参数校验、鉴权、下载保护、还原二次确认、
+//! Webhook 合并推送、限速。单测函数内串行执行，避免环境变量/端口竞争。
+//! `cargo test -p workday-server --test http_contract -- --nocapture`
+
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn start_server() -> (String, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "workday-http-{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("WORKDAY_DB", dir.join("data.db"));
+    let static_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../static");
+    let port = 19700 + (std::process::id() % 200) as u16;
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let _ = workday_server::serve("127.0.0.1", port, static_dir).await;
+        });
+    });
+    let base = format!("http://127.0.0.1:{}", port);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(r) = ureq::get(&format!("{}/healthz", base)).call() {
+            if r.status().as_u16() == 200 {
+                return (base, dir);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("服务启动超时");
+}
+
+fn with_headers<B>(
+    r: ureq::RequestBuilder<B>,
+    token: Option<&str>,
+    reauth: Option<&str>,
+) -> ureq::RequestBuilder<B> {
+    let mut r = r;
+    if let Some(t) = token {
+        r = r.header("X-Admin-Token", t);
+    }
+    if let Some(x) = reauth {
+        r = r.header("X-Reauth-Token", x);
+    }
+    r
+}
+
+fn call(
+    base: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    token: Option<&str>,
+    reauth: Option<&str>,
+) -> (u16, Value) {
+    let url = format!("{}{}", base, path);
+    let res = match method {
+        "GET" => with_headers(ureq::get(&url), token, reauth).call(),
+        "DELETE" => with_headers(ureq::delete(&url), token, reauth).call(),
+        "POST" => with_headers(ureq::post(&url), token, reauth)
+            .header("Content-Type", "application/json")
+            .send(body.expect("POST 需要 body").to_string()),
+        "PUT" => with_headers(ureq::put(&url), token, reauth)
+            .header("Content-Type", "application/json")
+            .send(body.expect("PUT 需要 body").to_string()),
+        _ => panic!("method"),
+    };
+    match res {
+        Ok(mut r) => {
+            let status = r.status().as_u16();
+            let text = r.body_mut().read_to_string().unwrap_or_default();
+            (status, serde_json::from_str(&text).unwrap_or(json!({})))
+        }
+        Err(ureq::Error::StatusCode(c)) => (c, json!({})),
+        Err(e) => panic!("请求失败 {}: {}", path, e),
+    }
+}
+
+fn mock_webhook() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let b2 = bodies.clone();
+    std::thread::spawn(move || {
+        for stream in l.incoming().take(10) {
+            let mut s = stream.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                match s.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(pos) = text.find("\r\n\r\n") {
+                            let head = &text[..pos];
+                            let len = head
+                                .lines()
+                                .find_map(|l| {
+                                    let ll = l.to_ascii_lowercase();
+                                    ll.strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + len {
+                                let body =
+                                    String::from_utf8_lossy(&buf[pos + 4..]).to_string();
+                                b2.lock().unwrap().push(body);
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let payload = b"{\"errcode\":0,\"errmsg\":\"ok\"}".to_vec();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.write_all(&payload);
+        }
+    });
+    (port, bodies)
+}
+
+#[test]
+fn http_contract_end_to_end() {
+    let (base, dir) = start_server();
+
+    // 1) 健康与 404
+    let (c, _) = call(&base, "GET", "/healthz", None, None, None);
+    assert_eq!(c, 200);
+    let (c, _) = call(&base, "GET", "/api/not-exist", None, None, None);
+    assert_eq!(c, 404);
+    println!("  健康/404: OK");
+
+    // 2) 参数校验
+    let (c, _) = call(&base, "POST", "/api/tasks", Some(&json!({})), None, None);
+    assert_eq!(c, 400, "空任务应 400");
+    let (c, _) = call(&base, "POST", "/api/attendance", Some(&json!({})), None, None);
+    assert_eq!(c, 400, "缺参数应 400");
+    println!("  参数校验: OK");
+
+    // 3) Webhook 合并推送
+    let (hook_port, hook_bodies) = mock_webhook();
+    let hook_url = format!("http://127.0.0.1:{}/hook", hook_port);
+    let (c, _) = call(
+        &base,
+        "PUT",
+        "/api/settings",
+        Some(&json!({ "webhook_url": hook_url })),
+        None,
+        None,
+    );
+    assert_eq!(c, 200);
+    for i in 1..=2 {
+        let (c, _) = call(
+            &base,
+            "POST",
+            "/api/rosters",
+            Some(&json!({ "name": format!("推送测试{}", i) })),
+            None,
+            None,
+        );
+        assert_eq!(c, 200);
+    }
+    std::thread::sleep(Duration::from_secs(6));
+    let bodies = hook_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "4 秒内多次变更应合并为一条: {:?}", bodies);
+    assert!(bodies[0].contains("合并 2 项变更"), "{}", bodies[0]);
+    let (_, logs) = call(&base, "GET", "/api/webhook/logs?limit=5", None, None, None);
+    assert_eq!(logs.as_array().unwrap().len(), 1);
+    assert_eq!(logs[0]["ok"], true);
+    println!("  Webhook 合并/记录: OK");
+
+    // 4) 鉴权与下载保护
+    let token = "insur132";
+    let (c, _) = call(
+        &base,
+        "PUT",
+        "/api/settings",
+        Some(&json!({ "admin_token": token })),
+        None,
+        None,
+    );
+    assert_eq!(c, 200);
+    let (c, _) = call(
+        &base,
+        "POST",
+        "/api/rosters",
+        Some(&json!({ "name": "无口令" })),
+        None,
+        None,
+    );
+    assert_eq!(c, 401);
+    let (c, _) = call(
+        &base,
+        "POST",
+        "/api/rosters",
+        Some(&json!({ "name": "带口令" })),
+        Some(token),
+        None,
+    );
+    assert_eq!(c, 200);
+    let (c, _) = call(&base, "GET", "/api/backup/download", None, None, None);
+    assert_eq!(c, 401);
+    let (c, body) = call(&base, "GET", "/api/backup/download", None, Some(token), None);
+    assert_eq!(c, 200);
+    let _ = body;
+    let (c, _) = call(&base, "GET", "/api/auth/verify", None, Some(token), None);
+    assert_eq!(c, 405, "verify 只接受 POST");
+    let (c, _) = call(&base, "POST", "/api/auth/verify", Some(&json!({})), Some(token), None);
+    assert_eq!(c, 200);
+    println!("  鉴权/下载保护: OK");
+
+    // 5) 还原二次确认（不做真实还原）
+    let (c, b) = call(&base, "POST", "/api/backup/run", Some(&json!({})), Some(token), None);
+    assert_eq!(c, 200);
+    let name = b["name"].as_str().unwrap().to_string();
+    let (c, _) = call(
+        &base,
+        "POST",
+        "/api/backup/restore",
+        Some(&json!({ "name": name })),
+        Some(token),
+        Some(token),
+    );
+    assert_eq!(c, 400);
+    let (c, _) = call(
+        &base,
+        "POST",
+        "/api/backup/restore",
+        Some(&json!({ "name": name, "confirm_name": name })),
+        Some(token),
+        Some("bad"),
+    );
+    assert_eq!(c, 403);
+    println!("  还原二次确认: OK");
+
+    // 6) 全量导出
+    let (c, v) = call(&base, "GET", "/api/export/full", None, Some(token), None);
+    assert_eq!(c, 200);
+    assert!(v["tables"]["persons"].is_array());
+    println!("  全量导出: OK");
+
+    // 7) 口令限速（最后执行）
+    let mut last = 0;
+    for _ in 0..10 {
+        let (c, _) = call(
+            &base,
+            "POST",
+            "/api/rosters",
+            Some(&json!({ "name": "x" })),
+            Some("wrong"),
+            None,
+        );
+        last = c;
+        if c == 429 {
+            break;
+        }
+    }
+    assert_eq!(last, 429, "连续错误应触发限速");
+    println!("  口令限速: OK (429)");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    std::env::remove_var("WORKDAY_DB");
+    let _ = TcpStream::connect("127.0.0.1:1");
+}

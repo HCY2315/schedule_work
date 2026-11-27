@@ -1,0 +1,14 @@
+[package]
+name = "workday-desktop"
+version.workspace = true
+edition.workspace = true
+description = "智能排班系统 · 桌面客户端（Tauri 外壳 + 内嵌 axum）"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+workday-server = { path = "../server" }
+tauri = { version = "2", features = [] }
+include_dir = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread"] }

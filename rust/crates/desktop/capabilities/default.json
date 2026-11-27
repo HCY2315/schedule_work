@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "默认能力（仅本地窗口，不使用 IPC）",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

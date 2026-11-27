@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "WorkdaySchedule",
+  "version": "0.1.0",
+  "identifier": "com.workday.schedule",
+  "build": {
+    "frontendDist": "../../../static"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb",
+      "appimage"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "category": "Utility",
+    "shortDescription": "智能排班系统",
+    "longDescription": "本地运行的智能排班与值班管理系统（离线、单文件数据库）"
+  }
+}

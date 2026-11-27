@@ -4,7 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智能排班系统</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b2545'/%3E%3Crect x='9' y='7' width='4' height='18' rx='2' fill='%237db0ff'/%3E%3Crect x='16' y='11' width='4' height='14' rx='2' fill='%233b82f6'/%3E%3Crect x='23' y='15' width='4' height='10' rx='2' fill='%231f4e94'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/style.css">
+<script>
+(function () {
+  try {
+    var m = localStorage.getItem('workday_theme') || 'system';
+    var sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    var t = (m === 'dark' || (m === 'system' && sysDark)) ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', t);
+    document.documentElement.style.colorScheme = t;
+  } catch (e) {}
+})();
+</script>
 </head>
 <body>
 <header class="topbar">
@@ -14,15 +26,19 @@
     <button data-tab="roster">人员名单</button>
     <button data-tab="perms">权限类别</button>
     <button data-tab="attendance">考勤与顶班</button>
+    <button data-tab="calendar">日历</button>
     <button data-tab="stats">统计</button>
     <button data-tab="settings">设置</button>
   </nav>
+  <button id="theme-btn" class="theme-btn" onclick="cycleTheme()" title="切换主题">🖥</button>
 </header>
+<div id="auth-bar" class="auth-bar" style="display:none"></div>
 <main>
   <section id="tab-tasks" class="tab active"></section>
   <section id="tab-roster" class="tab"></section>
   <section id="tab-perms" class="tab"></section>
   <section id="tab-attendance" class="tab"></section>
+  <section id="tab-calendar" class="tab"></section>
   <section id="tab-stats" class="tab"></section>
   <section id="tab-settings" class="tab"></section>
 </main>

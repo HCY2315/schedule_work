@@ -2,9 +2,9 @@
 
 一个**零第三方依赖**（纯 Python 标准库 + SQLite）的本地排班与考勤统计系统，面向小团队的值班/排班场景。启动后自动打开浏览器，在网页上完成名单、人员、权限、排班任务、自动排班、考勤录入、顶班、统计全流程。
 
-- 技术栈：Python 3.12+、`http.server`（手写 REST）、`sqlite3`、原生 HTML/CSS/JS
-- 运行形态：源码运行 / 单文件 `pyz` /（麒麟）PyInstaller 单文件可执行
-- 数据存储：同目录 `data.db`（SQLite，单文件，便于备份拷贝）
+- 技术栈：**Rust**（`axum` + `tokio` + `rusqlite`/ bundled SQLite）、原生 HTML/CSS/JS 前端
+- 运行形态：单二进制（服务端 4MB / 桌面客户端 Tauri 9.9MB），无运行时依赖
+- 数据存储：SQLite 单文件 `data.db`（便于备份拷贝）
 
 ---
 
@@ -69,6 +69,10 @@
 - 在名单下新建/编辑/删除人员，字段：姓名、工号、电话、备注、**权限集合**、**首选权限**、**类别**。
 - 选择「类别」时可一键套用该类别默认权限与首选权限；也可逐项自定义。
 - 人员的权限决定其可被排到哪些岗位。
+- **批量导入**：人员页支持「导入 Excel」（`.xlsx`/`.xls`/`.ods`，也兼容 CSV）；
+  按表头自动识别列：`姓名`（必填）、`工号`、`电话`、`类别`、`权限`、`首选权限`、`备注`，
+  权限可用 `、，,;；/` 或空格分隔。空姓名行与重复工号会跳过，未知类别/权限会给出警告。
+  「下载模板」可获取标准表头示例。
 - **删除采用软删除（停用）**：仅将人员置为 `status='disabled'` 并记录 `deleted_at`，**不删除**其历史排班与考勤记录；停用者不再出现在排班候选（`load_roster`）中，可随时**恢复**。
 - 人员页提供「显示已停用」开关（持久化于设置 `show_disabled`），可查看并恢复停用人员；列表对停用者标灰并显示「已停用」标签。
 
@@ -126,6 +130,8 @@
 - 保存即生效并持久化；排班、统计、顶班均实时读取最新配置。
 
 #### FR-12 数据持久化与备份
+- 「设置」页提供「**下载数据库备份**」按钮，调用 `GET /api/backup/download`：服务端用 `VACUUM INTO` 生成一致性快照后回传，WAL 模式下也不会出现半写文件；停机后可直接用它替换 `data.db` 还原。
+- 人员名单、统计、排班表均支持一键导出 Excel（`/api/.../export`），导出的名单 xlsx 可反向导入。
 - 权限、类别、考勤类型、名单、人员、任务、排班、考勤**全部落库**。
 - 启动初始化幂等（`CREATE TABLE IF NOT EXISTS` + 仅空表写默认值），**重启/升级不覆盖已有配置**。
 - 详见 [六、数据安全与备份](#六数据安全与备份)。
@@ -147,6 +153,71 @@
 - 「**一键修复悬空顶班**」按钮调用 `POST /api/selfcheck/repair`：对「`cover_of` 找不到底班」的孤立顶班行，若该岗位当天已有其它底班则删除，否则**升为底班**。
 - 约定：`cover_of` 存的是**被顶人的 `person_id`**（不是排班行 id）。
 
+#### FR-15 节假日与周末（独立「日历」页）
+- 顶栏「日历」页提供整月可视化：节假日红、周末灰、调休上班蓝，点击任意日期即可修改类型/名称，支持「批量到结束日期」与「恢复默认」。
+- 同页可直接维护公司日历规则（周末模式、周末系数、节假日系数、夜班系数与时段），并在线更新/预览/导出/恢复法定节假日。
+- 原「设置」页不再放置日期编辑，避免拥挤。
+- 日历把每天分为 **工作日 / 周末 / 法定节假日 / 调休上班**；只把「例外」存库，其余按周末规则自动推算。
+- **周末规则**三选一：固定周六日（可自定义哪几天）、大小周（可设小周锚点）、无周末（天天上班）。
+- **法定节假日**：内置 2025/2026 数据；支持**按年或按月**在线更新（多镜像自动回退），也可导入 JSON/CSV；公司自定义日期优先级最高，不会被覆盖。
+- **节假日值班加权**：总分 = 考勤权重 × 日期系数（周末默认 1.5、节假日默认 2.0，可调、可关）。
+- 排班日历/列表/打印标注节假日名称；统计增加「工作日/周末/节假日班次」；Webhook 返回 `day_type`/`holiday_name`。
+
+#### FR-17 计分系数与场景库（一期）
+- **单班得分 = 考勤权重 × 日期系数 × 夜班系数**，统一用于统计、顶班建议与自动排班公平性。
+- 日期系数：工作日 1、周末 1.5、节假日 2.0（可调）；夜班系数默认 1.0，夜班时段默认 22:00–06:00（可调）。**所有排班表默认都参与**。
+- **按排班表覆盖**：可在任务编辑中改为「独立权重」，单独设置周末/节假日/夜班系数（留空用全局）。
+- **12 种场景库**（行政 / 倒班值守 / 特殊），一键配置周末规则、系数、停排策略、轮转方式，并在需要时自动生成节假日加强岗；应用前显示影响范围与 **24 小时岗停排空岗风险**。
+- 自动排班按「加权负担」优先均衡，避免同一人反复承担节假日/夜班。
+
+#### FR-22 快速开始（新手 3 步）
+- 任务页顶部「快速开始」：**选值守方式 → 选名单/起名 → 生成排班**，自动创建排班表并生成当月排班。
+- 四种常见方式：行政班（周末+节假日休）、24 小时值守（三班倒）、全年无休、上一休二。
+- 首次使用会在任务页显示引导条，可「不再提示」。
+
+#### FR-25 运维增强
+- **Webhook 节流**：4 秒内多次写操作合并为一条通知；失败只记日志，不影响操作；设置页可看最近投递结果。
+- **备份还原（高危二次确认）**：备份列表「还原」需**完整输入备份文件名 + 重新输入管理员口令**；必须先设置口令；还原前自动再备份一次当前数据；还原会同时恢复备份当时的访问口令。
+- **全量导出**：一键导出 JSON（所有表，不含口令），用于归档/迁移。
+- **场景撤销**：应用场景后可一键恢复到应用前的周末规则/系数与各排班表策略。
+- **口令限速**：同一 IP 连续输错 8 次，锁定 5 分钟。
+- **性能**：连接池复用 + 审计按日期范围快照；统计页新增 Top 10 总分图表。
+- **CI**：`ci.sh` / GitHub Actions 跑单测、服务端构建、前端与脚本语法检查。
+
+#### FR-24 只读与登录
+- 设置口令后，所有人打开页面默认**只读**；顶部黄色状态条提示「修改需管理员登录」。
+- 点「管理员登录」输入口令后变为管理员（绿色状态条），可正常修改；可「退出登录」回到只读。
+- 只读时仍可查看所有页面与数据；编辑入口会先要求登录，登录后自动继续刚才的操作。
+
+#### FR-23 界面简化
+- **设置页常用/全部**：默认只显示常用项（外观、排班规则、人员显示、排班场景）；口令、Webhook、备份、审计、自检、考勤类型等在「全部设置」。
+- **任务编辑高级折叠**：默认只显示「基本信息 / 班次时段 / 排班覆盖」；权重、轮转、特殊时段、加强岗收进「高级设置」，已配置时显示数量标记。
+
+#### FR-18 轮转规则（二期）
+轮转模式四种，均只影响**自动排班**（手工指派仍可用）：
+- **不轮转**：按加权负担均衡。
+- **上 X 休 Y**：按人员序号错峰休息，适用「上一休二」等。
+- **固定班别**：人员按顺序固定到各时段（如固定白班/夜班）。
+- **班次轮换（四班三运转）**：按「每班连续 X 天 × 组数 G，全轮后休 Y 天」自动轮换白/中/夜班；例如 2 天 × 4 组、休 2 天 = 8 天周期，每天恰好 3 组覆盖 3 个班次。系统会把同一班次块**指定到同一人**（不会被“不连续同班次”规则打散）；固定班别同样按组内顺序轮休。
+
+#### FR-19 特殊时段（三期）
+- 任务可添加日期段覆盖：旺季/检修期/项目期临时改为「全年无休 / 仅工作日 / 跳过节假日」，结束后自动恢复。
+- 生成排班与排班表「停排」判断都会使用所在日期的特殊时段策略。
+
+#### FR-20 节假日/周末加强岗（三期）
+- 岗位可设「仅排日期」：每天 / 仅节假日 / 仅周末。适合节假日加强岗、周末巡查岗。
+- 任务编辑提供「**自动添加加强岗**」：为每个时段批量生成仅节假日/仅周末岗位（重复会自动跳过）。
+- 「节假日加强岗」场景会把排班表设为**每天排班**并为所有排班表自动生成加强岗位（否则节假日停排时加强岗用不上）。
+
+#### FR-21 自定义场景（三期）
+- 可把当前「周末规则 + 系数 + 停排策略」另存为自定义场景，随时一键应用；支持删除。
+
+#### FR-16 排班场景与停排
+- **按排班表**设置覆盖策略：`all_days`（全年无休）/ `workdays`（跳过周末+节假日）/ `off_holiday`（跳过节假日）/ `custom`（勾选跳过周末/节假日）。停排日**完全不生成排班**。
+- **四种公司场景一键向导**：① 按法定节假日放假（周末上班）② 法定节假日+双休 ③ 全年无休 ④ 全年无休+节假日系数；会同时配置周末规则、加权和所有排班表的覆盖策略。
+- 生成排班前**先预览**：返回将排/停排天数与明细，二次确认后再写库（`dry_run`）。
+- 日历/列表对停排日显示「停排」遮罩与原因；停排日仍可**临时手工安排**，需二次确认。
+
 ### 1.4 业务规则与约束（不变量）
 
 排班/顶班必须满足：
@@ -165,15 +236,26 @@
 
 ### 1.5 非功能需求
 
-- **NFR-1 依赖**：仅使用 Python 标准库，无 pip 依赖（`dependencies = []`）。
+- **NFR-1 依赖**：单二进制交付，目标机无需安装运行时（SQLite 静态链接进二进制）。
 - **NFR-2 离线**：完全本地运行，绑定 `127.0.0.1`，不联网。
-- **NFR-3 部署**：支持单文件 `pyz` 与（麒麟）PyInstaller 单文件；双击/脚本启动。
+- **NFR-3 部署**：服务端单二进制（4MB）/ 桌面客户端（Tauri 9.9MB）；`deploy_rust.sh` 一键滚动部署。
 - **NFR-4 可迁移**：数据集中在单个 `data.db`，拷贝即迁移。
-- **NFR-5 兼容**：Python ≥ 3.12；适配麒麟等国产 Linux。
+- **NFR-5 兼容**：Linux x86_64（musl 全静态）；无 GPU 环境已内置软件渲染兼容。
 - **NFR-6 可测试**：提供 `selftest.py` 与 E2E 脚本。
 - **NFR-7 免缓存**：静态资源 `Cache-Control: no-store`，避免升级后浏览器读到旧页面。
 - **NFR-8 端口**：默认 `8686`，可用环境变量 `WORKDAY_PORT` 覆盖；端口被占用时视为「已在运行」并打开浏览器。
 - **NFR-9 移动端**：窄屏（≤820px / ≤480px）自适应——顶栏导航换行、双栏变单列、列表表格在卡片内横向滚动、排班表纵向滚动；手机浏览器可直接使用。
+- **NFR-10 传输压缩**：文本响应（HTML/CSS/JS/JSON）按 `Accept-Encoding` 自动 gzip（静态 `app.js` 约 96KB→25KB），客户端不支持时回退明文。
+- **NFR-11 可观测**：非静态请求逐条打印访问日志（方法、路径、状态码、耗时），耗时单位 ms；`/static/*` 不打印以免刷屏。
+- **NFR-12 优雅退出**：同时响应 `SIGTERM` 与 `Ctrl+C`，K8s 滚动升级时先接受完在途请求再退出（配合 `preStop: sleep 3` 与 `terminationGracePeriodSeconds: 20`），实测滚动升级期间零失败。
+- **NFR-13 错误收口**：所有未预期异常统一返回 `500 {"error":"服务器内部错误（详情见服务端日志）"}`，详细错误只写服务端日志，避免泄露内部实现。
+- **NFR-14 只读 / 管理员模式**：设置 `admin_token` 后，页面默认进入**只读模式**（可查看全部内容）；顶部状态条提供「管理员登录」，登录后才能新增/修改/删除/导入/生成。所有 `POST/PUT/DELETE /api/*` 与下载接口需 `X-Admin-Token`（或 `Authorization: Bearer`/`?token=`），否则 401。未设置口令时不限制。
+- **NFR-15 审计与撤销**：排班调整、顶班、考勤、人员变更等写操作在事务内做行级前后快照，记录到 `audit` 表；支持按记录撤销（只回滚该次改动的行），并标记 `undone` 防重复撤销。
+- **NFR-16 自动备份**：服务启动后每小时检查一次，每天自动 `VACUUM INTO` 到数据库同级的 `backups/`，按 `backup_keep` 保留最近若干份；设置页可查看/下载/立即备份。
+- **NFR-17 主动通知**：配置 `webhook_url` 后推送文本通知，**4 秒内的多次变更会合并成一条**，避免刷屏；**自动适配企业微信 / 钉钉 / 飞书** 群机器人格式；最近 200 次投递结果可在设置页查看（`/api/webhook/logs`）。
+- **NFR-18 下载鉴权**：口令启用后，完整数据库备份与 Excel 导出同样需要口令（前端用带鉴权的 fetch 下载，无口令时弹窗输入）。
+- **NFR-19 审计留存**：`audit_keep` 控制操作日志保留条数（默认 5000），超出自动清理最旧记录。
+- **NFR-20 可观测探针**：`/healthz` 做 DB 探测供 K8s 探针使用；`/api/version` 返回版本、时区、数据库路径与进程号。
 
 ---
 
@@ -187,20 +269,23 @@
 | `categories` | `id, name, perm_ids(JSON), preferred_perm_id` | 人员类别与默认权限（默认 管理岗~外包岗） |
 | `rosters` | `id, name` | 名单 |
 | `persons` | `id, roster_id, name, code, phone, category_id, perm_ids(JSON), preferred_perm_id, remark, status, deleted_at` | 人员；`status`=`active`/`disabled`（软删除），`deleted_at` 记录停用时间 |
-| `tasks` | `id, name, roster_id` | 排班任务（=排班表） |
+| `tasks` | `id, name, roster_id, staffing_mode, skip_weekend, skip_holiday, weight_mode, weekend_weight, holiday_weight, night_weight, rotation_mode, rotation_work, rotation_rest, rotation_anchor, rotation_groups` | 排班任务（=排班表）；停排策略、权重覆盖、轮转规则（含组数） |
+| `staffing_periods` | `id, task_id, start_date, end_date, staffing_mode, note` | 特殊时段（旺季/检修/项目）覆盖停排策略 |
+| `scenarios` | `id, name, config(JSON), created_at` | 自定义场景 |
 | `slots` | `id, task_id, idx, start, "end"` | 班次时段 |
-| `positions` | `id, slot_id, name, perm_id, perm_ids(JSON)` | 岗位要求的权限集合（`perm_ids` 为准，需全部满足；`perm_id` 为兼容镜像=首个） |
+| `positions` | `id, slot_id, name, perm_id, perm_ids(JSON), only_days` | 岗位要求的权限集合；`only_days`=``/`holiday`/`weekend` 控制仅在这些日子排班 |
 | `schedules` | `id, task_id, date, slot_id, position_id, person_id, cover_of`，`UNIQUE(task_id,date,position_id,person_id)` | 排班记录；`cover_of` 指向被顶班者 |
 | `attendance` | `id, person_id, date, kind, reason`，`UNIQUE(person_id,date)` | 考勤记录 |
 | `att_kinds` | `kind(PK), label, weight, unavailable, sort` | 考勤类型配置（运行期唯一来源） |
-| `settings` | `key(PK), value` | 全局设置键值对（`multi_shift`、`show_disabled`、`cover_multi_shift`、`avoid_repeat_slot`） |
+| `settings` | `key(PK), value` | 全局设置键值对（排班规则、口令、Webhook、备份、周末/节假日等） |
+| `calendar_days` | `date(PK), kind, name, source, note` | 日历例外：`holiday/makeup/workday/weekend`；`source=preset/custom` |
 
 **索引**（加速按日期/人员/岗位查询）：`schedules` 上 `date`、`(person_id,date)`、`(task_id,date)`、`slot_id`、`position_id`、`(date,position_id)`；`attendance` 上 `date`、`(person_id,date)`；`persons(roster_id)`、`persons(status)`、`slots(task_id)`、`positions(slot_id)`。
 
 **说明**
 - `perm_ids` 以 JSON 字符串存储（如 `[1,2,3]`）。
 - `att_kinds` 是「考勤类型」的唯一运行期来源，`normal` 恒存在。
-- `settings` 用于运行期可调规则（`multi_shift`：允许多班次，默认 `1`；`show_disabled`：人员列表是否显示已停用者，默认 `0`；`cover_multi_shift`：顶班允许一人一天多班，默认 `0`；`avoid_repeat_slot`：同任务不连续两天同班次，默认 `1`）。**启动时会把缺失的默认键写入 `settings` 表**（`INSERT OR IGNORE`，绝不覆盖你已改动的值）。
+- `settings` 用于运行期可调规则（`multi_shift`：允许多班次，默认 `1`；`show_disabled`：人员列表是否显示已停用者，默认 `0`；`cover_multi_shift`：顶班允许一人一天多班，默认 `0`；`avoid_repeat_slot`：同任务不连续两天同班次，默认 `1`；`admin_token`：写操作管理员口令，默认空=不鉴权；`webhook_url`：主动推送地址，默认空=关闭；`auto_backup`：每日自动备份，默认 `1`；`backup_keep`：备份保留份数，默认 `14`；`audit_keep`：操作日志保留条数，默认 `5000`；`weekend_mode`：`sat_sun`/`alt`/`none`；`weekend_days`：周末是周几（1=周一…7=周日，默认 `6,7`）；`alt_anchor`：大小周“小周”锚点周一；`weight_by_daytype`：是否按日期加权；`weekend_weight`/`holiday_weight`：周末/节假日系数；`holiday_source_url`：在线节假日源，支持 `{year}` 占位；`night_weight`：夜班系数（默认 1.0）；`night_start`/`night_end`：夜班时段（默认 22:00/06:00））。口令不会通过接口回显，只返回 `admin_token_set` 标记。**启动时会把缺失的默认键写入 `settings` 表**（`INSERT OR IGNORE`，绝不覆盖你已改动的值）。
 - `persons.status` 为软删除标记；旧库在启动时由 `_migrate_persons_soft_delete` **幂等补列**（自动 `ALTER TABLE`），无需手工迁移。
 - 旧库中占位的权限（`A~E`）与类别（`一类~六类`）会在启动时由 `_migrate_rename_placeholders` **幂等改名**为真实名称（消防/电工/急救/驾驶/厨师、管理岗~外包岗）；若目标名称已存在则跳过，不会产生重名。
 - 考勤类型占位名 `A事/B事` 由 `_migrate_att_kind_labels` 在启动时**幂等改名**为 `事假/病假`（仅当旧名存在）。
@@ -213,11 +298,23 @@
 
 REST，JSON 收发。基址 `http://127.0.0.1:8686`。
 
+> 设置 `admin_token` 后，写请求与**下载类接口**（`/api/backup/download`、`/api/backups/{name}`、`*/export`）需要口令：请求头 `X-Admin-Token` / `Authorization: Bearer`，或查询参数 `?token=`。健康、版本、列表与只读查询不受限。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/meta` | 元数据：名单、权限、类别、考勤类型、**设置**等 |
 | GET/POST/PUT | `/api/att_kinds` | 读取/保存考勤类型配置 |
-| GET/POST/PUT | `/api/settings` | 读取/保存全局设置（`multi_shift`、`show_disabled`、`cover_multi_shift`、`avoid_repeat_slot`；未知键报错） |
+| GET/POST/PUT | `/api/settings` | 读取/保存全局设置（`multi_shift`、`show_disabled`、`cover_multi_shift`、`avoid_repeat_slot`、`cover_window`、`lock_past`、`admin_token`、`webhook_url`、`auto_backup`、`backup_keep`；未知键报错） |
+| GET | `/healthz` | 健康探针（含 DB 探测；失败返回 503） |
+| POST | `/api/auth/verify` | 校验管理员口令（供前端登录使用；口令正确返回 200，否则 401） |
+| GET | `/api/calendar` | 日历（`?year=Y[&month=M]`，含每天类型/名称/来源与规则设置） |
+| PUT/DELETE | `/api/calendar/{date}` | 设置某天类型 / 恢复默认 |
+| POST | `/api/calendar/batch` | 批量设置（`start/end/kind/name`） |
+| POST | `/api/calendar/fetch` | **在线更新节假日**（`year`、可选 `month`、`save`；多镜像回退） |
+| POST | `/api/calendar/import` | 导入节假日数据（`days:[{date,name,isOffDay}]`，可按月） |
+| POST | `/api/calendar/reset` | 删除预设节假日（保留公司自定义），可按月 |
+| GET | `/api/calendar/export` | 导出日历 CSV（`?year=&month=`） |
+| GET | `/api/version` | 版本/时区/数据库路径/进程号 |
 | GET | `/api/selfcheck` | 数据一致性自检（返回 `ok/issues/checks/counts`） |
 | POST | `/api/selfcheck/repair` | 一键修复悬空顶班（`cover_of` 找不到底班的孤立顶班行） |
 | GET/POST | `/api/permissions` | 列出 / 新增权限 |
@@ -227,13 +324,24 @@ REST，JSON 收发。基址 `http://127.0.0.1:8686`。
 | GET/POST | `/api/rosters` | 列出 / 新建名单 |
 | PUT/DELETE | `/api/rosters/{id}` | 重命名 / 删除名单 |
 | GET | `/api/rosters/{id}/persons` | 名单下人员 |
+| POST | `/api/rosters/{id}/persons/import` | **批量导入人员**（请求体为 xlsx/xls/ods/csv 原始字节） |
+| GET | `/api/templates/persons.csv` | 下载人员导入模板（CSV，带 BOM） |
+| GET | `/api/rosters/{id}/persons/export` | **导出人员名单**（xlsx） |
 | POST | `/api/persons` | 新建人员 |
 | PUT/DELETE | `/api/persons/{id}` | 编辑 / **停用**人员（软删除，保留历史） |
 | POST | `/api/persons/{id}/restore` | **恢复**已停用人员 |
 | GET/POST | `/api/tasks` | 列出 / 新建任务 |
-| GET/PUT/DELETE | `/api/tasks/{id}` | 读取 / 编辑 / 删除任务 |
-| POST | `/api/tasks/{id}/generate` | 自动排班（可带 `start_date` 做增量重排） |
+| GET/PUT/DELETE | `/api/tasks/{id}` | 读取 / 编辑 / 删除任务（含停排、权重、轮转 `rotation_*` 字段） |
+| GET/POST | `/api/tasks/{id}/periods` | 特殊时段列表 / 新增（`start/end/staffing_mode/note`） |
+| POST | `/api/tasks/{id}/boost` | **自动生成加强岗**（`scope=holiday/weekend`、`count`、`name`；重复跳过） |
+| DELETE | `/api/periods/{id}` | 删除特殊时段 |
+| POST | `/api/tasks/{id}/generate` | 自动排班（可带 `start_date` 增量重排；`dry_run=true` 仅预览停排） |
+| GET/POST | `/api/scenarios` | 场景库（12 种内置 + 自定义）；POST 保存自定义场景 |
+| DELETE | `/api/scenarios/{id}` | 删除自定义场景 |
+| POST | `/api/scenario` | **一键应用场景**（`admin_double` / `admin_single` / `admin_alt` / `statutory_only` / `always_3shift` / `always_2shift` / `always_day` / `rotate_4_3` / `rotate_1_2` / `peak_season` / `holiday_boost` / `project_temp`） |
 | GET | `/api/tasks/{id}/schedule` | 读取某月排班（含考勤标记） |
+| GET | `/api/tasks/{id}/on-duty` | **Webhook：当前时刻在岗人员**（支持 `?at=YYYY-MM-DDTHH:MM` 指定时间） |
+| GET | `/webhook/tasks/{id}/on-duty` | 同上（对外集成别名） |
 | PUT | `/api/schedule/assign` | 手工指派/调整 |
 | GET/POST/DELETE | `/api/attendance` | 列出 / 录入 / 删除考勤 |
 | POST | `/api/attendance/range` | 起止日期批量录入 |
@@ -242,84 +350,186 @@ REST，JSON 收发。基址 `http://127.0.0.1:8686`。
 | DELETE | `/api/cover` | 撤销顶班 |
 | GET | `/api/stats` | 统计（按排班表分区；`?year=Y&month=M`，`month` 省略=整年，`year=0`=历年） |
 | GET | `/api/stats/detail` | 统计明细（`?person_id=P&year=Y&month=M`） |
+| GET | `/api/stats/export` | **导出统计**（xlsx；`?year=Y&month=M`，同 `/api/stats` 语义） |
+| GET | `/api/tasks/{id}/schedule/export` | **导出排班表**（xlsx；`?year=Y&month=M`） |
+| GET | `/api/backup/download` | **下载数据库快照**（`VACUUM INTO` 一致性备份，`data.db`） |
+| POST | `/api/backup/run` | **立即备份**到 `backups/`（返回文件名） |
+| GET | `/api/backups` | 备份列表（文件名/大小/修改时间） |
+| GET | `/api/backups/{name}` | 下载指定备份文件 |
+| POST | `/api/webhook/test` | 发送测试推送（返回 `platform/status/detail`；平台错误码会以 502 报错） |
+| GET | `/api/webhook/logs` | 最近推送记录（`?limit=10`） |
+| POST | `/api/backup/restore` | **用指定备份还原**（需 `{name, confirm_name}` + `X-Reauth-Token`；先自动备份当前数据） |
+| GET | `/api/export/full` | **导出全部数据**（JSON，含所有表，不含管理员口令） |
+| GET | `/api/scenario/history` | 场景应用历史（`?limit=5`） |
+| POST | `/api/scenario/revert` | **撤销上次场景应用**（恢复周末规则/系数与各表停排/轮转） |
+| GET | `/api/audit` | 操作记录（`?limit=20`，含动作/详情/增删改计数/是否已撤销） |
+| POST | `/api/audit/undo` | **撤销**最近一次操作（可传 `{"id":N}` 指定） |
+
+### Webhook：当前在岗人员
+
+按「当前时间」匹配该任务的班次时段（`start <= now < end`），返回各岗位实际在岗人员（含顶班）。
+
+```bash
+curl "http://<host>:30086/webhook/tasks/2/on-duty"
+curl "http://<host>:30086/webhook/tasks/2/on-duty?at=2026-10-19T02:00"   # 指定时间
+```
+
+```json
+{
+  "task_id": 2, "task_name": "总值班室 24 小时值守",
+  "now": "2026-10-19T02:00", "date": "2026-10-19", "time": "02:00",
+  "slot": { "slot_id": 4, "start": "00:00", "end": "08:00" },
+  "slots": [ { "slot_id": 4, "start": "00:00", "end": "08:00" } ],
+  "on_duty_count": 2,
+  "on_duty": [
+    { "slot": "00:00-08:00", "position_name": "值班长", "person_id": 33,
+      "name": "吴建华", "code": "XF2023009",
+      "is_cover": true, "covered_for": "周雅琴", "covered_for_code": "XF2023008",
+      "base_name": "周雅琴", "base_code": "XF2023008",
+      "kind": "normal", "kind_label": "正常", "absent": false, "vacant": false },
+    { "slot": "00:00-08:00", "position_name": "值守员", "person_id": 42,
+      "name": "曹雨欣", "code": "XF2023022",
+      "is_cover": false, "covered_for": null, "covered_for_code": null,
+      "base_name": "曹雨欣", "base_code": "XF2023022",
+      "kind": "normal", "kind_label": "正常", "absent": false, "vacant": false }
+  ]
+}
+```
+
+- `code` / `base_code` / `covered_for_code` 为**工号**（人员 `code` 字段）
+- `on_duty_count` 只统计**真正在岗**的人（排除空岗 `vacant` 和不在岗 `absent`）
+- 若当前时间不在任何班次内 → `slots: []`、`on_duty: []`、`on_duty_count: 0`
+- 该接口无鉴权，建议仅在局域网内暴露
+
+
+### 人员批量导入
+
+人员页工具栏 →「导入 Excel」，选择 `.xlsx` / `.xls` / `.ods` / `.csv` 文件即可。
+
+| 列（表头，自动匹配） | 说明 |
+|---|---|
+| 姓名 | **必填**；为空的行会跳过 |
+| 工号 | 名单内重复则跳过该行并提示 |
+| 电话 | 原样保存 |
+| 类别 | 按名称匹配类别；不存在则留空并警告 |
+| 权限 | 多个权限用 `、，,;；/` 或空格分隔；未知权限忽略并警告 |
+| 首选权限 | 按名称匹配 |
+| 备注 | 原样保存 |
+
+接口：`POST /api/rosters/{id}/persons/import`，请求体为文件原始字节（非 multipart）。
+后端按文件头自动判定格式（`PK` → xlsx/ods，`D0CF11E0` → xls，其余按 CSV/TSV，UTF-8 或 GBK 自动识别）。
+
+返回：
+
+```json
+{ "imported": 3, "skipped": 2,
+  "warnings": ["第5行：类别「不存在类别」不存在，已留空", "第6行：工号 XF9001 已存在，跳过"] }
+```
+
 
 ---
 
 ## 四、运行与打包
 
-### 方式一：源码运行（开发）
+> 后端已由 Python 全量重写为 Rust（2026-10），前端（`static/`）未改动。以下为 Rust 版运行方式。
+
+### 方式一：服务端（局域网 / k3s）
 
 ```bash
-python3 server.py
-# 浏览器自动打开 http://127.0.0.1:8686
+cd rust
+cargo run --release -p workday-server          # 默认 127.0.0.1:8686
+# 或指定：
+WORKDAY_HOST=0.0.0.0 WORKDAY_PORT=8686 \
+WORKDAY_DB=/var/lib/schedule-web/data.db \
+WORKDAY_STATIC=$PWD/../static \
+cargo run --release -p workday-server
 ```
 
-- 数据文件：脚本同目录的 `data.db`。
-- 可用环境变量：
-  - `WORKDAY_PORT=8686` 指定端口
-  - `WORKDAY_NO_BROWSER=1` 不自动打开浏览器
-- **一键重启**（改了代码后必须重启进程才生效）：
-  ```bash
-  ./restart.sh        # 自动杀旧进程 + 重启 + 健康检查 + 提示强刷
-  ```
-  前端 JS/CSS 改动请按 `Ctrl+Shift+R` 强制刷新；后端 Python 改动必须重启进程。
+访问 `http://127.0.0.1:8686`。
 
-### 方式二：单文件 pyz（免安装，跨平台）
+### 方式二：部署到 k3s（滚动升级，不停服）
 
 ```bash
-./build_pyz.sh                 # 生成 dist/排班系统.pyz
-python3 dist/排班系统.pyz      # 运行（数据文件在 dist/data.db）
+./deploy_rust.sh          # 构建 musl 全静态二进制 -> 发布 -> 滚动升级
 ```
 
-- 单文件，拷到目标机器（有 `python3` 即可）直接运行。
-- **数据文件与 pyz 同目录**（`dist/data.db`）。
+- 产物发布到 `/home/chaoyue/workday-rs/`（`workday-server` + `static/`）
+- 通过 hostPath 挂载进 Pod（单节点方案，无需推送镜像）
+- 正式出镜像：`docker build -f deploy/rust/Dockerfile -t workday-rs:0.1.0 .`（`FROM scratch` + 静态二进制）
+- 回滚：重新 `git checkout` 旧版本后 `./deploy_rust.sh`
 
-### 方式三：麒麟系统单文件可执行
+### 方式三：桌面客户端（Tauri 外壳 + 内嵌服务）
 
 ```bash
-./build_kylin.sh                       # 需在目标麒麟机器上执行（PyInstaller）
-./dist/排班系统                        # 运行，首次在同目录生成 data.db
-./创建桌面图标.sh                      # 创建桌面/菜单快捷方式
+./run_desktop.sh          # 首次会编译约 5 分钟
 ```
 
-停止服务：`pkill -f 排班系统`（注意会匹配到自身时请改用 PID `kill`）。
-
----
+- 同一进程内嵌 axum（`127.0.0.1:8686`）+ Tauri 窗口加载该地址，**前端零改动**
+- 无 GPU / 虚拟机环境已内置兼容默认（`WEBKIT_DISABLE_COMPOSITING_MODE=1`、
+  `LIBGL_ALWAYS_SOFTWARE=1`、`GDK_BACKEND=x11`），启动时自重启注入，可被环境变量覆盖
+- `WORKDAY_HEADLESS=1 ./run_desktop.sh` 只跑内嵌服务不开窗（CI 用）
+- 打包安装包需 `cargo tauri build` 且 `bundle.active: true`（当前为 false）
 
 ## 五、测试
 
-```bash
-python3 selftest.py            # 后端自测（业务规则/配置/分组/顶班/多班次/自检）
-```
-
-- `selftest.py`：**134 项断言**，覆盖公平性（含**时段均衡**与**缺人轮换空岗**）、配置化、按排班表分组统计、顶班覆盖、多班次开关、数据自检、**人员软删除/恢复**、**增量重排**、**老库自动迁移**、**生成的时间重叠校验**、**统计按月查询**、**顶班自检/修复**、**顶班多班开关**、**不连续同班次开关**、**设置项显式落库/跨重启持久**、**岗位多权限**、**positions 老库迁移**等场景。
-- 前端 E2E（可选，需 playwright-core + chromium）：
-  ```bash
-  E2E_BASE=http://127.0.0.1:8686 node /tmp/opencode/pw/e2e.js       # 全流程回归（34 项）
-  E2E_BASE=http://127.0.0.1:8686 node /tmp/opencode/pw/newfeat.js   # 设置页开关 + 顶班多班 + 不连续同班次 + 自检/修复 + 数据文件路径 + 统计折叠（29 项）
-  E2E_BASE=http://127.0.0.1:8686 node /tmp/opencode/pw/newfeat2.js  # 人员停用/恢复 + 增量重排（16 项）
-  E2E_BASE=http://127.0.0.1:8686 node /tmp/opencode/pw/newfeat3.js  # 新增人员默认值 + 排班表纵向布局（11 项）
-  E2E_BASE=http://127.0.0.1:8686 node /tmp/opencode/pw/newfeat5.js  # 统计按月查询 + 全部月份=年（11 项）
-  E2E_BASE=http://127.0.0.1:8686 node /tmp/opencode/pw/newfeat6.js  # 岗位多权限（「＋权限」弹窗选择）（12 项）
-  E2E_BASE=http://127.0.0.1:8686 node /tmp/opencode/pw/mobile.js    # 手机端(390x844)无横向溢出/单列/导航可见（10 项）
-  E2E_BASE=http://127.0.0.1:8686 node /tmp/opencode/pw/lazy.js      # 大数据(320行)统计懒渲染（7 项，需大数据库）
-  ```
-  E2E 断言**标签无关**（从 `/api/meta.att_kinds` 动态取名称/权重），可在 `事假/病假` 等任意自定义名称下通过。
-
-### 测试数据
+Rust 后端与 Python 版做了**逐字段对拍**，脚本在 `~/workday-e2e/`（持久目录）：
 
 ```bash
-rm -f data.db && python3 seed_demo.py --db data.db          # 全新两组测试数据
-python3 seed_demo.py --append --db data.db                  # 幂等追加第二组
-python3 seed_demo.py --force  --db data.db                  # 清空业务数据后重建
+# 1) 读端点对拍（同一数据，Python 与 Rust 各起一端口）
+python3 ~/workday-e2e/diff_api.py http://127.0.0.1:8897 http://127.0.0.1:8898 2 2026 2026-10-19
+# 2) 写端点对拍（建名单/人员/任务/生成排班/指派/考勤/顶班/统计/自检/删除）
+python3 ~/workday-e2e/write_diff.py http://127.0.0.1:8897 http://127.0.0.1:8898
+# 3) 语义与错误路径对拍（规则开关、参数校验、状态码、软删除恢复）
+python3 ~/workday-e2e/semantics_diff.py http://127.0.0.1:8897 http://127.0.0.1:8898
+# 4) 浏览器行为回归（39 项：日历/分页/搜索/考勤/统计明细/主题/移动端）
+BASE=http://127.0.0.1:30086 node ~/workday-e2e/regress.js
+# 5) 导出/备份/gzip 回归（7 项）
+BASE=http://127.0.0.1:30086 node ~/workday-e2e/p1_check.js
+# 6) 口令/Webhook/备份/审计撤销回归（13 项，建议对数据库副本跑）
+BASE=http://127.0.0.1:8927 node ~/workday-e2e/p2_check.js
+# 7) 拖拽调班回归（6 项，建议对数据库副本跑）
+BASE=http://127.0.0.1:8939 node ~/workday-e2e/drag_check.js
+# 8) 节假日/周末/加权/在线更新回归（11 项，建议对数据库副本跑）
+BASE=http://127.0.0.1:8955 node ~/workday-e2e/holiday_ui.js
+# 9) 排班场景/停排/生成预览/权重回归（16 项，建议对数据库副本跑）
+BASE=http://127.0.0.1:8959 node ~/workday-e2e/scenario_ui.js
+# 10) 日历页（可视化编辑/批量/规则）回归（10 项）
+BASE=http://127.0.0.1:8970 node ~/workday-e2e/calendar_ui.js
+# 11) 轮转/特殊时段/加强岗自动生成/自定义场景回归（12 项）
+BASE=http://127.0.0.1:8969 node ~/workday-e2e/phase23_ui.js
+# 12) 快速开始向导 + 常用/全部 + 高级折叠回归（12 项）
+BASE=http://127.0.0.1:8986 node ~/workday-e2e/wizard_ui.js
+# 13) 只读/管理员登录回归（10 项）
+BASE=http://127.0.0.1:8999 node ~/workday-e2e/auth_ui.js
+# 14) 运维增强回归（12 项：推送记录、还原确认、导出、场景撤销、图表、移动端日历）
+BASE=http://127.0.0.1:9014 node ~/workday-e2e/ops_ui.js
 ```
 
-- `seed_demo.py` 生成：两组人员、两个任务、当月排班。
-- `--force` 仅清空**业务数据**（排班/人员/任务/名单），**不影响** 权限/类别/考勤类型配置。
+- **Rust 测试（共 67 项）**：`cd rust && cargo test -p workday-core -p workday-server`
+  - 单元测试 42：时间/重叠/权限/生成/增量/顶班/冲突/备份/审计撤销/日历规则/停排策略/轮转/特殊时段/加强岗/班次轮换
+  - 场景矩阵 7：停排模式、四班三运转覆盖与连续班次、固定班别、加强岗/特殊时段、人手不足、请假排除、加权公平
+  - 算法边界 11：闰年/月边界、调休上班、多班次开关、不连续同班次、权限过滤、特殊时段优先级、重复生成一致性、日期加权、停用人员、岗位不足、单人轮转
+  - 数据完整性 5：自检干净库、注入腐败检出、悬空顶班修复、删除任务级联、全量导出无口令
+  - 备份还原 1：备份→改数据→还原→损坏备份拒绝
+  - HTTP 契约 1：健康/404/参数校验/鉴权/下载保护/还原二次确认/Webhook 合并/限速
+- 对拍结果：读 16 + 写 19 + 语义 36 = **71 项 0 差异**；浏览器回归 **39 + 7 + 13 + 7 + 5 + 6 + 9 + 10 + 12 + 16 + 12 + 10 + 12 项全过**。
 
----
+> 需要 Python 版做对照时：`git checkout HEAD -- server.py scheduler.py db.py` 即可临时恢复。
 
 ## 六、数据安全与备份
+
+### 方式四：桌面安装包（deb / AppImage）
+
+```bash
+./package_desktop.sh          # 生成 deb 与 AppImage，约 3~5 分钟
+# 产物：
+#   rust/target/release/bundle/deb/WorkdaySchedule_0.1.0_amd64.deb
+#   rust/target/release/bundle/appimage/WorkdaySchedule_0.1.0_amd64.AppImage
+```
+
+- 安装：`sudo dpkg -i WorkdaySchedule_0.1.0_amd64.deb`，或直接 `chmod +x *.AppImage && ./WorkdaySchedule_*.AppImage`。
+- 前端资源在编译期**内嵌进二进制**，运行时释放到临时目录，因此单文件即可运行，无需额外拷贝 `static/`。
+- 仅运行内嵌服务不开窗口：`WORKDAY_HEADLESS=1 WorkdaySchedule_*.AppImage`。
 
 ### 结论：权限等配置数据均在数据库（`data.db`）中，重启/升级不会丢失
 
@@ -336,11 +546,9 @@ python3 seed_demo.py --force  --db data.db                  # 清空业务数据
 3. 写入即 `commit()`，SQLite 事务保证落盘。
 
 **注意事项**
-1. **数据库文件位置**：
-   - 源码运行 → 读**脚本同目录** `data.db`
-   - pyz 运行 → 读 **pyz 同目录** `dist/data.db`
-   - 两者是**两个不同的库**；**迁移/分发时务必把 `data.db` 与程序一起拷贝**，否则目标机会新建空库（默认 消防/电工/急救/驾驶/厨师）。
-2. `seed_demo.py --force` 会清空业务数据（配置不受影响）——勿在生产库执行。
+1. **数据库文件位置**：由 `WORKDAY_DB` 决定；未设置时读**可执行文件同目录** `data.db`
+   （k3s 中固定为 `/data/data.db`）。**迁移时务必把 `data.db` 一起拷贝**，
+   否则目标机会新建空库（默认 消防/电工/急救/驾驶/厨师）。
 3. 边界：若把所有权限删光，下次启动会因表为空**重新写入默认权限（消防/电工/急救/驾驶/厨师）**。
 4. 目前无自动备份/导出功能，建议**定期手工备份 `data.db`**。
 
@@ -352,11 +560,11 @@ python3 seed_demo.py --force  --db data.db                  # 清空业务数据
 
 1. **看启动日志 / 设置页**：启动时会打印 `数据文件: /绝对路径/data.db`；「设置」页底部也有「数据文件」卡片显示当前库路径。
    - 若该路径**每次启动都不一样**，或每次都提示「首次创建」，就说明程序位置/运行目录在变。
-2. **三种运行方式的数据文件位置不同**：
-   - 源码 `python3 server.py` → 脚本同目录 `./data.db`
-   - pyz `python3 排班系统.pyz` → **pyz 同目录** `data.db`
-   - 可执行 `./排班系统` → **可执行文件同目录** `data.db`
-   - 从**不同位置/方式**启动会各用各的库 → 配置看起来「丢了」。**固定从同一处启动**即可。
+2. **不同启动方式可能用不同的库**：
+   - 本地 `cargo run` → 可执行文件同目录 `data.db`
+   - 显式 `WORKDAY_DB=/path/data.db` → 用指定的库
+   - 桌面客户端 → 同目录 `data.db`（或 `WORKDAY_DB`）
+   - 从**不同位置/方式**启动会各用各的库 → 配置看起来「丢了」。**固定同一处启动并固定 `WORKDAY_DB`** 即可。
 3. 换新版本时，**把旧的 `data.db` 一起带过去**（放到程序同目录）。
 4. 不要把程序放在重启会被清空的目录（如某些临时目录）。
 
@@ -366,35 +574,54 @@ python3 seed_demo.py --force  --db data.db                  # 清空业务数据
 
 ```
 work_day/
-├── server.py              # HTTP 服务 + 路由 + REST 处理
-├── scheduler.py           # 排班核心：自动排班/公平性/顶班建议/统计
-├── db.py                  # 数据库：schema、初始化、种子、配置读写
-├── selftest.py            # 后端自测
-├── seed_demo.py           # 测试数据生成
-├── static/
-│   ├── index.html         # 页面骨架
-│   ├── app.js             # 前端逻辑（渲染/交互/折叠持久化）
-│   └── style.css          # 样式
-├── build_pyz.sh           # 打包单文件 pyz
-├── build_kylin.sh         # 麒麟 PyInstaller 打包
-├── 创建桌面图标.sh         # 创建桌面/菜单快捷方式
-├── pyproject.toml
-├── data.db                # 源码运行数据库（.gitignore，运行时生成）
-└── dist/
-    ├── 排班系统.pyz        # 打包产物
-    └── data.db            # 打包运行数据库
+├── rust/                        # 后端 + 桌面客户端（全部 Rust）
+│   ├── Cargo.toml               # workspace
+│   └── crates/
+│       ├── core/                # db/api/scheduler/handlers/backup/audit/push/calendar + assets/holidays-*.json
+│       ├── server/              # lib.rs（axum 路由）+ main.rs
+│       └── desktop/             # Tauri 外壳 + 内嵌服务
+├── static/                      # 前端（未改动）
+│   ├── index.html
+│   ├── app.js
+│   └── style.css
+├── deploy/
+│   ├── rust/Dockerfile          # FROM scratch 镜像（静态二进制）
+│   └── k3s/app-rs.yaml          # Rust 版 Deployment
+├── deploy_rust.sh               # 一键构建并滚动部署到 k3s
+├── run_desktop.sh               # 启动桌面客户端
+├── package_desktop.sh           # 构建 deb / AppImage 安装包
+├── ci.sh                        # 本地一键校验（单测 + 构建 + 语法）
+├── .github/workflows/ci.yml     # CI
+├── data.db                      # 运行期数据库（.gitignore）
+└── README.md
 ```
 
----
+## 演示模式（仅展示，正式上线请关闭）
+
+`static/app.js` 顶部有三个常量：
+
+```js
+const DEMO_ADMIN_TOKEN = 'Wk@2026#D3m0!xQ'; // 登录框预填口令（需与后端 settings.admin_token 一致）
+const DEMO_AUTO_LOGIN = false;               // true=打开页面自动登录（会跳过只读演示）
+const DEMO_SHOW_HINT = true;                 // 登录框显示“演示口令已预填”
+```
+
+正式上线：把 `DEMO_ADMIN_TOKEN` 置空、`DEMO_SHOW_HINT` 设为 `false`，并在「设置 → 全部设置 → 访问口令」修改/清除后端口令。
+**注意：写死在前端的口令任何人查看源码都能看到，只能用于演示环境。**
 
 ## 附：环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `WORKDAY_PORT` | `8686` | 服务端口 |
-| `WORKDAY_NO_BROWSER` | 未设置 | 设置后启动不自动打开浏览器 |
-
----
+| `WORKDAY_PORT` | `8686` | 监听端口 |
+| `WORKDAY_HOST` | `127.0.0.1` | 监听地址（k3s 中为 `0.0.0.0`） |
+| `WORKDAY_DB` | 可执行文件同目录 `data.db` | SQLite 路径（k3s 中为 `/data/data.db`） |
+| `WORKDAY_STATIC` | 可执行文件同目录 `static` | 前端静态资源目录 |
+| `TZ` | `Asia/Shanghai` | 时区（内置 tzdb，不依赖系统 zoneinfo；用于「今天」、历史锁定、备份文件日期、审计时间等） |
+| `WORKDAY_HEADLESS` | 未设置 | 桌面端设为 `1` 时只跑内嵌服务，不开窗口 |
+| `WEBKIT_DISABLE_COMPOSITING_MODE` | `1`（桌面端内置） | 无 GPU 环境兼容，可覆盖 |
+| `LIBGL_ALWAYS_SOFTWARE` | `1`（桌面端内置） | 强制软件渲染，可覆盖 |
+| `GDK_BACKEND` | `x11`（桌面端内置） | 强制 X11 后端，可覆盖 |
 
 ## 八、适用团队规模与扩展性
 

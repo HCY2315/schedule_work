@@ -184,6 +184,18 @@
 - **性能**：连接池复用 + 审计按日期范围快照；统计页新增 Top 10 总分图表。
 - **CI**：`ci.sh` / GitHub Actions 跑单测、服务端构建、前端与脚本语法检查。
 
+#### FR-26 多用户与角色（商业化基础）
+- **账号**：`users` 表，密码 **Argon2id** 哈希；用户名唯一。
+- **角色**：
+  - `admin` 管理员：全部权限（设置、用户、场景、备份还原、审计）
+  - `scheduler` 排班员：排班、考勤、顶班、日历、人员/名单；**不能**改设置/用户/备份还原/场景
+  - `viewer` 只读：仅查看
+- **登录**：用户名+密码 → 会话 token（7 天）；`POST /api/login`、`/api/logout`、`GET /api/me`。
+- **首次初始化**：没有任何用户且未设旧口令时进入「待初始化」，页面顶部可「创建管理员」（`POST /api/setup`）。
+- **迁移**：若库里已有旧 `admin_token` 且还没有用户，首次启动会自动创建 `admin` 用户（密码=旧口令）。
+- **审计操作人**：审计记录新增 `actor`/`ip`，操作记录页显示"谁改的"。
+- 旧 `admin_token` 仍保留为兼容/脚本令牌（写操作带 `X-Admin-Token`），但页面统一走账号登录。
+
 #### FR-24 只读与登录
 - 设置口令后，所有人打开页面默认**只读**；顶部黄色状态条提示「修改需管理员登录」。
 - 点「管理员登录」输入口令后变为管理员（绿色状态条），可正常修改；可「退出登录」回到只读。
@@ -249,7 +261,7 @@
 - **NFR-11 可观测**：非静态请求逐条打印访问日志（方法、路径、状态码、耗时），耗时单位 ms；`/static/*` 不打印以免刷屏。
 - **NFR-12 优雅退出**：同时响应 `SIGTERM` 与 `Ctrl+C`，K8s 滚动升级时先接受完在途请求再退出（配合 `preStop: sleep 3` 与 `terminationGracePeriodSeconds: 20`），实测滚动升级期间零失败。
 - **NFR-13 错误收口**：所有未预期异常统一返回 `500 {"error":"服务器内部错误（详情见服务端日志）"}`，详细错误只写服务端日志，避免泄露内部实现。
-- **NFR-14 只读 / 管理员模式**：设置 `admin_token` 后，页面默认进入**只读模式**（可查看全部内容）；顶部状态条提供「管理员登录」，登录后才能新增/修改/删除/导入/生成。所有 `POST/PUT/DELETE /api/*` 与下载接口需 `X-Admin-Token`（或 `Authorization: Bearer`/`?token=`），否则 401。未设置口令时不限制。
+- **NFR-14 多用户鉴权**：未登录可查看；写操作按角色放行（admin/scheduler/viewer）。页面登录走会话 token（`X-Session-Token`），旧 `admin_token` 作为兼容令牌保留。未初始化（无用户且无旧口令）时为开放模式，顶部提示创建管理员。
 - **NFR-15 审计与撤销**：排班调整、顶班、考勤、人员变更等写操作在事务内做行级前后快照，记录到 `audit` 表；支持按记录撤销（只回滚该次改动的行），并标记 `undone` 防重复撤销。
 - **NFR-16 自动备份**：服务启动后每小时检查一次，每天自动 `VACUUM INTO` 到数据库同级的 `backups/`，按 `backup_keep` 保留最近若干份；设置页可查看/下载/立即备份。
 - **NFR-17 主动通知**：配置 `webhook_url` 后推送文本通知，**4 秒内的多次变更会合并成一条**，避免刷屏；**自动适配企业微信 / 钉钉 / 飞书** 群机器人格式；最近 200 次投递结果可在设置页查看（`/api/webhook/logs`）。
@@ -306,7 +318,13 @@ REST，JSON 收发。基址 `http://127.0.0.1:8686`。
 | GET/POST/PUT | `/api/att_kinds` | 读取/保存考勤类型配置 |
 | GET/POST/PUT | `/api/settings` | 读取/保存全局设置（`multi_shift`、`show_disabled`、`cover_multi_shift`、`avoid_repeat_slot`、`cover_window`、`lock_past`、`admin_token`、`webhook_url`、`auto_backup`、`backup_keep`；未知键报错） |
 | GET | `/healthz` | 健康探针（含 DB 探测；失败返回 503） |
-| POST | `/api/auth/verify` | 校验管理员口令（供前端登录使用；口令正确返回 200，否则 401） |
+| POST | `/api/auth/verify` | 校验旧版访问口令（兼容脚本；正确 200，否则 401） |
+| POST | `/api/login` | 用户名+密码登录，返回会话 token |
+| POST | `/api/logout` | 退出登录（注销会话） |
+| GET | `/api/me` | 当前身份（`mode/username/role/users/configured`） |
+| POST | `/api/setup` | 首次初始化管理员（仅当无用户且无旧口令） |
+| GET/POST | `/api/users` | 用户列表 / 新增用户（仅管理员） |
+| PUT/DELETE | `/api/users/{id}` | 修改角色/启停/重置密码 / 停用（仅管理员） |
 | GET | `/api/calendar` | 日历（`?year=Y[&month=M]`，含每天类型/名称/来源与规则设置） |
 | PUT/DELETE | `/api/calendar/{date}` | 设置某天类型 / 恢复默认 |
 | POST | `/api/calendar/batch` | 批量设置（`start/end/kind/name`） |
@@ -499,7 +517,7 @@ BASE=http://127.0.0.1:8970 node ~/workday-e2e/calendar_ui.js
 BASE=http://127.0.0.1:8969 node ~/workday-e2e/phase23_ui.js
 # 12) 快速开始向导 + 常用/全部 + 高级折叠回归（12 项）
 BASE=http://127.0.0.1:8986 node ~/workday-e2e/wizard_ui.js
-# 13) 只读/管理员登录回归（10 项）
+# 13) 多用户/角色/只读/审计操作人回归（14 项，需放在最后跑）
 BASE=http://127.0.0.1:8999 node ~/workday-e2e/auth_ui.js
 # 14) 运维增强回归（12 项：推送记录、还原确认、导出、场景撤销、图表、移动端日历）
 BASE=http://127.0.0.1:9014 node ~/workday-e2e/ops_ui.js
@@ -512,7 +530,7 @@ BASE=http://127.0.0.1:9014 node ~/workday-e2e/ops_ui.js
   - 数据完整性 5：自检干净库、注入腐败检出、悬空顶班修复、删除任务级联、全量导出无口令
   - 备份还原 1：备份→改数据→还原→损坏备份拒绝
   - HTTP 契约 1：健康/404/参数校验/鉴权/下载保护/还原二次确认/Webhook 合并/限速
-- 对拍结果：读 16 + 写 19 + 语义 36 = **71 项 0 差异**；浏览器回归 **39 + 7 + 13 + 7 + 5 + 6 + 9 + 10 + 12 + 16 + 12 + 10 + 12 项全过**。
+- 对拍结果：读 16 + 写 19 + 语义 36 = **71 项 0 差异**；浏览器回归 **39 + 7 + 13 + 7 + 5 + 6 + 9 + 10 + 12 + 16 + 12 + 12 + 5 + 14 项全过**。
 
 > 需要 Python 版做对照时：`git checkout HEAD -- server.py scheduler.py db.py` 即可临时恢复。
 
@@ -601,12 +619,13 @@ work_day/
 `static/app.js` 顶部有三个常量：
 
 ```js
-const DEMO_ADMIN_TOKEN = 'Wk@2026#D3m0!xQ'; // 登录框预填口令（需与后端 settings.admin_token 一致）
+const DEMO_USERNAME = 'admin';               // 登录框预填用户名
+const DEMO_PASSWORD = 'Wk@2026#D3m0!xQ';     // 登录框预填密码（需与后端用户一致）
 const DEMO_AUTO_LOGIN = false;               // true=打开页面自动登录（会跳过只读演示）
-const DEMO_SHOW_HINT = true;                 // 登录框显示“演示口令已预填”
+const DEMO_SHOW_HINT = true;                 // 登录框显示“演示账号已预填”
 ```
 
-正式上线：把 `DEMO_ADMIN_TOKEN` 置空、`DEMO_SHOW_HINT` 设为 `false`，并在「设置 → 全部设置 → 访问口令」修改/清除后端口令。
+正式上线：把 `DEMO_PASSWORD` 置空、`DEMO_SHOW_HINT` 设为 `false`，并在「设置 → 用户管理」修改账号密码。
 **注意：写死在前端的口令任何人查看源码都能看到，只能用于演示环境。**
 
 ## 附：环境变量

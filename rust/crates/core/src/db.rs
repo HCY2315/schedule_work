@@ -26,6 +26,11 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("night_weight", "1.0"),
     ("night_start", "22:00"),
     ("night_end", "06:00"),
+    ("min_rest_hours", "0"),
+    ("max_consecutive_days", "0"),
+    ("max_month_shifts", "0"),
+    ("max_month_hours", "0"),
+    ("ics_token", ""),
 ];
 
 pub const DEFAULT_PERMISSIONS: &[&str] = &["消防", "电工", "急救", "驾驶", "厨师"];
@@ -166,6 +171,21 @@ CREATE TABLE IF NOT EXISTS sessions(
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS requests(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    person_id INTEGER NOT NULL,
+    target_person_id INTEGER,
+    date TEXT NOT NULL,
+    att_kind TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    reviewed_at TEXT NOT NULL DEFAULT '',
+    review_note TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS webhook_log(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
@@ -216,6 +236,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_ts       ON audit(id);
 CREATE INDEX IF NOT EXISTS idx_periods_task   ON staffing_periods(task_id, start_date);
 CREATE INDEX IF NOT EXISTS idx_hooklog_id     ON webhook_log(id);
 CREATE INDEX IF NOT EXISTS idx_sessions_user  ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_exp   ON sessions(expires_at);
 ";
 

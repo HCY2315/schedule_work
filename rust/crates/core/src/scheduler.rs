@@ -670,6 +670,323 @@ pub fn load_task(conn: &Connection, task_id: i64) -> rusqlite::Result<Option<Tas
     }))
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Limits {
+    pub min_rest_min: i64,
+    pub max_consec: i64,
+    pub max_month_shifts: i64,
+    pub max_month_hours: i64,
+}
+
+impl Limits {
+    pub fn load(conn: &Connection) -> Self {
+        let n = |k: &str| {
+            crate::db::get_setting_uncached(conn, k)
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(0)
+        };
+        Self {
+            min_rest_min: n("min_rest_hours").clamp(0, 24) * 60,
+            max_consec: n("max_consecutive_days").clamp(0, 60),
+            max_month_shifts: n("max_month_shifts").clamp(0, 1000),
+            max_month_hours: n("max_month_hours").clamp(0, 1000),
+        }
+    }
+    pub fn any(&self) -> bool {
+        self.min_rest_min > 0
+            || self.max_consec > 0
+            || self.max_month_shifts > 0
+            || self.max_month_hours > 0
+    }
+}
+
+pub fn slot_minutes(start: &str, end: &str) -> i64 {
+    let a = tomin(start);
+    let mut b = tomin(end);
+    if b <= a {
+        b = a + 1;
+    }
+    b - a
+}
+
+fn parse_day(date: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+}
+
+fn abs_min(d: NaiveDate, hhmm: &str) -> i64 {
+    d.num_days_from_ce() as i64 * 1440 + tomin(hhmm)
+}
+
+#[derive(Default)]
+pub struct DayLimits {
+    pub consecutive: HashMap<i64, i64>,
+    pub month_count: HashMap<i64, i64>,
+    pub month_minutes: HashMap<i64, i64>,
+    pub intervals: HashMap<i64, Vec<(i64, i64)>>,
+}
+
+pub fn load_day_limits(
+    conn: &Connection,
+    roster: &[Person],
+    date: &str,
+    limits: &Limits,
+) -> DayLimits {
+    let mut out = DayLimits::default();
+    if !limits.any() {
+        return out;
+    }
+    let d = match parse_day(date) {
+        Some(x) => x,
+        None => return out,
+    };
+    let ids: HashSet<i64> = roster.iter().map(|p| p.id).collect();
+    let month_start = d.with_day(1).unwrap();
+    let month_end = if d.month() == 12 {
+        NaiveDate::from_ymd_opt(d.year() + 1, 1, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(d.year(), d.month() + 1, 1).unwrap()
+    };
+    // 本月累计
+    if let Ok(mut st) = conn.prepare(
+        "SELECT sc.person_id, s.start, s.\"end\" FROM schedules sc JOIN slots s ON s.id=sc.slot_id \
+         WHERE sc.date>=?1 AND sc.date<?2",
+    ) {
+        if let Ok(rows) = st.query_map(
+            params![month_start.format("%Y-%m-%d").to_string(), month_end.format("%Y-%m-%d").to_string()],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        ) {
+            for (pid, st_, en) in rows.flatten() {
+                if ids.contains(&pid) {
+                    *out.month_count.entry(pid).or_insert(0) += 1;
+                    *out.month_minutes.entry(pid).or_insert(0) += slot_minutes(&st_, &en);
+                }
+            }
+        }
+    }
+    // 连续上班天数
+    if limits.max_consec > 0 {
+        let lookback = limits.max_consec + 2;
+        let start = d - Duration::days(lookback);
+        let mut days: HashMap<i64, HashSet<String>> = HashMap::new();
+        if let Ok(mut st) = conn.prepare(
+            "SELECT DISTINCT person_id, date FROM schedules WHERE date>=?1 AND date<?2",
+        ) {
+            if let Ok(rows) = st.query_map(
+                params![start.format("%Y-%m-%d").to_string(), date],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            ) {
+                for (pid, dt) in rows.flatten() {
+                    if ids.contains(&pid) {
+                        days.entry(pid).or_default().insert(dt);
+                    }
+                }
+            }
+        }
+        for pid in ids.iter() {
+            let set = match days.get(pid) {
+                Some(x) => x,
+                None => continue,
+            };
+            let mut count = 0;
+            let mut cur = d - Duration::days(1);
+            while set.contains(&cur.format("%Y-%m-%d").to_string()) {
+                count += 1;
+                cur -= Duration::days(1);
+            }
+            out.consecutive.insert(*pid, count);
+        }
+    }
+    // 休息间隔（前后各一天）
+    if limits.min_rest_min > 0 {
+        let s0 = d - Duration::days(1);
+        let s1 = d + Duration::days(1);
+        if let Ok(mut st) = conn.prepare(
+            "SELECT sc.person_id, sc.date, s.start, s.\"end\" FROM schedules sc \
+             JOIN slots s ON s.id=sc.slot_id WHERE sc.date>=?1 AND sc.date<=?2",
+        ) {
+            if let Ok(rows) = st.query_map(
+                params![s0.format("%Y-%m-%d").to_string(), s1.format("%Y-%m-%d").to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            ) {
+                for (pid, dt, st_, en) in rows.flatten() {
+                    if !ids.contains(&pid) {
+                        continue;
+                    }
+                    if let Some(dd) = parse_day(&dt) {
+                        out.intervals
+                            .entry(pid)
+                            .or_default()
+                            .push((abs_min(dd, &st_), abs_min(dd, &en)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn rest_ok(intervals: &[(i64, i64)], start: i64, end: i64, min_rest: i64) -> bool {
+    for (a, b) in intervals {
+        if *b <= start {
+            if start - *b < min_rest {
+                return false;
+            }
+        } else if *a >= end && *a - end < min_rest {
+            return false;
+        }
+    }
+    true
+}
+
+fn consecutive_before(conn: &Connection, pid: i64, d: NaiveDate, max: i64) -> i64 {
+    let mut count = 0;
+    let mut cur = d - Duration::days(1);
+    let limit = max + 1;
+    for _ in 0..limit {
+        let ds = cur.format("%Y-%m-%d").to_string();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schedules WHERE person_id=?1 AND date=?2",
+                params![pid, ds],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        count += 1;
+        cur -= Duration::days(1);
+    }
+    count
+}
+
+fn month_load(conn: &Connection, pid: i64, d: NaiveDate) -> (i64, i64) {
+    let start = d.with_day(1).unwrap();
+    let end = if d.month() == 12 {
+        NaiveDate::from_ymd_opt(d.year() + 1, 1, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(d.year(), d.month() + 1, 1).unwrap()
+    };
+    let mut count = 0;
+    let mut minutes = 0;
+    if let Ok(mut st) = conn.prepare(
+        "SELECT s.start, s.\"end\" FROM schedules sc JOIN slots s ON s.id=sc.slot_id \
+         WHERE sc.person_id=?1 AND sc.date>=?2 AND sc.date<?3",
+    ) {
+        if let Ok(rows) = st.query_map(
+            params![pid, start.format("%Y-%m-%d").to_string(), end.format("%Y-%m-%d").to_string()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            for (st_, en) in rows.flatten() {
+                count += 1;
+                minutes += slot_minutes(&st_, &en);
+            }
+        }
+    }
+    (count, minutes)
+}
+
+fn person_intervals(
+    conn: &Connection,
+    pid: i64,
+    d: NaiveDate,
+    exclude: Option<(i64, i64)>,
+) -> Vec<(i64, i64)> {
+    let s0 = d - Duration::days(1);
+    let s1 = d + Duration::days(1);
+    let mut out = Vec::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT sc.task_id, sc.position_id, sc.date, s.start, s.\"end\" FROM schedules sc \
+         JOIN slots s ON s.id=sc.slot_id WHERE sc.person_id=?1 AND sc.date>=?2 AND sc.date<=?3",
+    ) {
+        if let Ok(rows) = st.query_map(
+            params![pid, s0.format("%Y-%m-%d").to_string(), s1.format("%Y-%m-%d").to_string()],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        ) {
+            for (tid, pos, dt, st_, en) in rows.flatten() {
+                if let Some((et, ep)) = exclude {
+                    if tid == et && pos == ep {
+                        continue;
+                    }
+                }
+                if let Some(dd) = parse_day(&dt) {
+                    out.push((abs_min(dd, &st_), abs_min(dd, &en)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 手工指派/顶班前的约束校验。
+pub fn validate_limits(
+    conn: &Connection,
+    pid: i64,
+    date: &str,
+    start: &str,
+    end: &str,
+    limits: &Limits,
+    exclude: Option<(i64, i64)>,
+) -> Result<(), String> {
+    if !limits.any() {
+        return Ok(());
+    }
+    let d = parse_day(date).ok_or_else(|| "日期非法".to_string())?;
+    if limits.max_consec > 0 {
+        let c = consecutive_before(conn, pid, d, limits.max_consec);
+        if c >= limits.max_consec {
+            return Err(format!(
+                "该人员已连续上班 {} 天（上限 {} 天）",
+                c, limits.max_consec
+            ));
+        }
+    }
+    if limits.max_month_shifts > 0 || limits.max_month_hours > 0 {
+        let (cnt, mins) = month_load(conn, pid, d);
+        if limits.max_month_shifts > 0 && cnt >= limits.max_month_shifts {
+            return Err(format!(
+                "该人员本月班次已达上限（{} 班）",
+                limits.max_month_shifts
+            ));
+        }
+        let add = slot_minutes(start, end);
+        if limits.max_month_hours > 0 && mins + add > limits.max_month_hours * 60 {
+            return Err(format!(
+                "该人员本月工时将超过上限（{} 小时）",
+                limits.max_month_hours
+            ));
+        }
+    }
+    if limits.min_rest_min > 0 {
+        let ivs = person_intervals(conn, pid, d, exclude);
+        let s = abs_min(d, start);
+        let e = abs_min(d, end);
+        if !rest_ok(&ivs, s, e, limits.min_rest_min) {
+            return Err(format!(
+                "该人员休息时间不足（两次班次之间至少 {} 小时）",
+                limits.min_rest_min / 60
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn insert_schedule(
     conn: &Connection,
     task_id: i64,
@@ -826,6 +1143,7 @@ pub fn generate_month(
         }
     }
 
+    let limits = Limits::load(conn);
     let mut warnings: Vec<String> = Vec::new();
     for date in &gen_dates {
         let mode = periods
@@ -843,6 +1161,7 @@ pub fn generate_month(
             &mut slot_count,
             &mode,
             &roster_index,
+            &limits,
         )?;
         warnings.append(&mut w);
     }
@@ -869,6 +1188,7 @@ fn generate_day(
     slot_count: &mut HashMap<(i64, i64), i64>,
     mode: &str,
     roster_index: &HashMap<i64, i64>,
+    limits: &Limits,
 ) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     let slot_by_id: HashMap<i64, &Slot> = task.slots.iter().map(|s| (s.id, s)).collect();
@@ -882,6 +1202,7 @@ fn generate_day(
     )
     .map_err(|e| e.to_string())?;
     let cal = crate::calendar::Resolver::load(conn, Some(date), Some(date));
+    let mut dl = load_day_limits(conn, roster, date, limits);
     let multi = crate::db::multi_shift_enabled(conn);
     let avoid_repeat = crate::db::avoid_repeat_slot_enabled(conn)
         && !matches!(task.rotation_mode.as_str(), "shift_cycle" | "fixed_shift");
@@ -977,6 +1298,36 @@ fn generate_day(
             if assigned.contains(&p.id) || (avoid_repeat && yslots.get(&p.id) == Some(&sid)) {
                 continue;
             }
+            if limits.max_consec > 0
+                && *dl.consecutive.get(&p.id).unwrap_or(&0) >= limits.max_consec
+            {
+                continue;
+            }
+            if limits.max_month_shifts > 0
+                && *dl.month_count.get(&p.id).unwrap_or(&0) >= limits.max_month_shifts
+            {
+                continue;
+            }
+            let mins = slot_minutes(&slot.start, &slot.end);
+            if limits.max_month_hours > 0
+                && dl.month_minutes.get(&p.id).copied().unwrap_or(0) + mins
+                    > limits.max_month_hours * 60
+            {
+                continue;
+            }
+            if limits.min_rest_min > 0 {
+                if let Some(d) = parse_day(date) {
+                    let ivs = dl.intervals.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]);
+                    if !rest_ok(
+                        ivs,
+                        abs_min(d, &slot.start),
+                        abs_min(d, &slot.end),
+                        limits.min_rest_min,
+                    ) {
+                        continue;
+                    }
+                }
+            }
             let ok = if multi {
                 !has_conflict(
                     day_busy.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]),
@@ -1018,6 +1369,14 @@ fn generate_day(
             }
         };
         assigned.insert(pick.id);
+        *dl.month_count.entry(pick.id).or_insert(0) += 1;
+        *dl.month_minutes.entry(pick.id).or_insert(0) += slot_minutes(&slot.start, &slot.end);
+        if let Some(d) = parse_day(date) {
+            dl.intervals
+                .entry(pick.id)
+                .or_default()
+                .push((abs_min(d, &slot.start), abs_min(d, &slot.end)));
+        }
         *gen_count.entry(pick.id).or_insert(0) += 1;
         *slot_count.entry((pick.id, sid)).or_insert(0) += 1;
         {
@@ -1217,6 +1576,15 @@ pub fn apply_cover(
     let k = attendance_kind(conn, person_id, date).map_err(|e| e.to_string())?;
     if kinds.absent(k.as_deref()) {
         return Err("该人员当天已登记不在岗".into());
+    }
+    {
+        let (st_, en) = conn
+            .query_row("SELECT start, \"end\" FROM slots WHERE id=?1", params![slot_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let limits = Limits::load(conn);
+        validate_limits(conn, person_id, date, &st_, &en, &limits, None)?;
     }
     {
         let mut st = conn

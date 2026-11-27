@@ -369,6 +369,90 @@ fn http_contract_end_to_end() {
     assert_eq!(actor, "sched", "审计应记录操作人: {:?}", a);
     println!("  多用户/角色/审计操作人: OK");
 
+    // 7.5) 申请审批 / 报表 / ICS 角色
+    let (_, ro) = call(
+        &base,
+        "POST",
+        "/api/rosters",
+        Some(&json!({ "name": "申请测试名单" })),
+        Some(&adm),
+        None,
+    );
+    let rid2 = ro["id"].as_i64().unwrap();
+    let (_, per) = call(
+        &base,
+        "POST",
+        "/api/persons",
+        Some(&json!({ "roster_id": rid2, "name": "申请人" })),
+        Some(&adm),
+        None,
+    );
+    let pid = per["id"].as_i64().unwrap();
+    let (_, tk) = call(
+        &base,
+        "POST",
+        "/api/tasks",
+        Some(&json!({
+            "name": "申请测试任务", "roster_id": rid2,
+            "slots": [{ "start": "08:00", "end": "16:00", "positions": [{ "name": "岗", "perm_ids": [] }] }]
+        })),
+        Some(&adm),
+        None,
+    );
+    let task_id = tk["id"].as_i64().unwrap();
+    // 只读可提交申请
+    let (c, rq) = call(
+        &base,
+        "POST",
+        "/api/requests",
+        Some(&json!({ "kind": "leave", "person_id": pid, "date": "2026-12-20", "att_kind": "a" })),
+        Some(&vw),
+        None,
+    );
+    assert_eq!(c, 200, "只读应可提交申请");
+    let req_id = rq["id"].as_i64().unwrap();
+    // 只读不能审批
+    let (c, _) = call(
+        &base,
+        "POST",
+        &format!("/api/requests/{}/approve", req_id),
+        Some(&json!({})),
+        Some(&vw),
+        None,
+    );
+    assert_eq!(c, 403, "只读不应能审批");
+    // 排班员可以审批
+    let (c, _) = call(
+        &base,
+        "POST",
+        &format!("/api/requests/{}/approve", req_id),
+        Some(&json!({})),
+        Some(&sch),
+        None,
+    );
+    assert_eq!(c, 200, "排班员应能审批");
+    // 报表：只读 403，排班员 200
+    let (c, _) = call(&base, "GET", "/api/reports/monthly?year=2026&month=12", None, Some(&vw), None);
+    assert_eq!(c, 403);
+    let (c, _) = call(&base, "GET", "/api/reports/monthly?year=2026&month=12", None, Some(&sch), None);
+    assert_eq!(c, 200);
+    // ICS 令牌：只读 403，排班员 200
+    let (c, _) = call(&base, "POST", "/api/ics/token", Some(&json!({})), Some(&vw), None);
+    assert_eq!(c, 403);
+    let (c, t) = call(&base, "POST", "/api/ics/token", Some(&json!({})), Some(&sch), None);
+    assert_eq!(c, 200);
+    let ics_token = t["token"].as_str().unwrap().to_string();
+    let (c, _) = call(
+        &base,
+        "GET",
+        &format!("/api/tasks/{}/calendar.ics?token={}", task_id, ics_token),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(c, 200, "ICS 应可访问");
+    println!("  申请/报表/ICS 权限: OK");
+
     // 8) 口令限速（最后执行）
     let mut last = 0;
     for _ in 0..10 {

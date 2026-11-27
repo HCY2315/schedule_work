@@ -205,6 +205,31 @@ pub fn delete_rosters(conn: &Connection, rid: i64) -> Res {
     ok(json!({"ok": true}))
 }
 
+/// 全部在用人员（用于申请选择，跨名单）。
+pub fn all_persons(conn: &Connection) -> Value {
+    let mut st = match conn.prepare(
+        "SELECT p.id, p.name, COALESCE(p.code,''), p.roster_id, COALESCE(r.name,'') \
+         FROM persons p LEFT JOIN rosters r ON r.id=p.roster_id \
+         WHERE p.status='active' ORDER BY p.roster_id, p.id",
+    ) {
+        Ok(x) => x,
+        Err(_) => return json!([]),
+    };
+    let rows: Vec<Value> = st
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "code": r.get::<_, String>(2)?,
+                "roster_id": r.get::<_, i64>(3)?,
+                "roster_name": r.get::<_, String>(4)?,
+            }))
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    json!(rows)
+}
+
 pub fn get_persons(conn: &Connection, rid: i64) -> Res {
     let sql = if db::show_disabled_enabled(conn) {
         format!("SELECT {} FROM persons WHERE roster_id=?1 ORDER BY id", PERSON_COLS)
@@ -404,6 +429,30 @@ pub fn put_settings(conn: &Connection, body: &Value) -> Res {
             let n: f64 = sv.trim().parse().unwrap_or(-1.0);
             if !(0.0..=9.0).contains(&n) {
                 return err("night_weight 只能取 0~9");
+            }
+            sv = n.to_string();
+        } else if k == "min_rest_hours" {
+            let n: i64 = sv.trim().parse().unwrap_or(-1);
+            if !(0..=24).contains(&n) {
+                return err("min_rest_hours 只能取 0~24");
+            }
+            sv = n.to_string();
+        } else if k == "max_consecutive_days" {
+            let n: i64 = sv.trim().parse().unwrap_or(-1);
+            if !(0..=60).contains(&n) {
+                return err("max_consecutive_days 只能取 0~60");
+            }
+            sv = n.to_string();
+        } else if k == "max_month_shifts" {
+            let n: i64 = sv.trim().parse().unwrap_or(-1);
+            if !(0..=1000).contains(&n) {
+                return err("max_month_shifts 只能取 0~1000");
+            }
+            sv = n.to_string();
+        } else if k == "max_month_hours" {
+            let n: i64 = sv.trim().parse().unwrap_or(-1);
+            if !(0..=1000).contains(&n) {
+                return err("max_month_hours 只能取 0~1000");
             }
             sv = n.to_string();
         } else if k == "night_start" || k == "night_end" {
@@ -1334,6 +1383,20 @@ pub fn assign(conn: &Connection, tid: i64, body: &Value) -> Res {
         let y = sc::yesterday_slots(conn, tid, &date).map_err(s500)?;
         if y.get(&person_id) == Some(&slot_id) && cur != Some(person_id) {
             return err("该人员昨天上的是同一班次，需保持轮动");
+        }
+    }
+    {
+        let limits = sc::Limits::load(conn);
+        if let Err(e) = sc::validate_limits(
+            conn,
+            person_id,
+            &date,
+            &slot_start,
+            &slot_end,
+            &limits,
+            Some((tid, position_id)),
+        ) {
+            return err(&e);
         }
     }
 

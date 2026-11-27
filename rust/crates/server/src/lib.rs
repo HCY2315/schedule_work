@@ -4,6 +4,7 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::Router;
+use chrono::Datelike;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -175,6 +176,7 @@ fn needs_identity(method: &axum::http::Method, path: &str) -> bool {
         path,
         "/api/backup/download" | "/api/export/full" | "/api/audit" | "/api/backups"
     ) || path.starts_with("/api/backups/")
+        || path.starts_with("/api/reports")
         || path == "/api/users"
         || path.starts_with("/api/users/");
     write || protected
@@ -200,14 +202,21 @@ fn role_allows(role: &str, method: &axum::http::Method, path: &str) -> bool {
     if role == "admin" {
         return true;
     }
-    if role != "scheduler" {
-        return false;
-    }
     let write = matches!(
         *method,
         Method::POST | Method::PUT | Method::DELETE | Method::PATCH
     );
-    write && scheduler_can_write(path)
+    if role == "scheduler" {
+        if path.starts_with("/api/reports") {
+            return true;
+        }
+        if *method == Method::POST && path == "/api/ics/token" {
+            return true;
+        }
+        return write && (scheduler_can_write(path) || path.starts_with("/api/requests"));
+    }
+    // 只读账号可以提交申请
+    *method == Method::POST && path == "/api/requests"
 }
 
 async fn auth_middleware(
@@ -877,6 +886,206 @@ async fn users_delete(AxPath(id): AxPath<i64>) -> Response {
             .map_err(|e| (400u16, e))
     })
     .await
+}
+
+async fn ics_token_ep() -> Response {
+    let out = tokio::task::spawn_blocking(|| -> Result<String, String> {
+        let c = workday_core::db::connect().map_err(|e| e.to_string())?;
+        let mut t = workday_core::db::get_setting(&c, "ics_token");
+        if t.trim().is_empty() {
+            t = workday_core::auth::random_token();
+            workday_core::db::set_setting(&c, "ics_token", &t).map_err(|e| e.to_string())?;
+        }
+        Ok(t)
+    })
+    .await;
+    match out {
+        Ok(Ok(t)) => json_response(StatusCode::OK, &serde_json::json!({ "token": t })),
+        Ok(Err(e)) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({ "error": e }),
+        ),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+async fn ics_allowed(token: Option<String>) -> bool {
+    let (ics, admin) = tokio::task::spawn_blocking(|| {
+        match workday_core::db::connect() {
+            Ok(c) => (
+                workday_core::db::get_setting(&c, "ics_token"),
+                workday_core::db::get_setting(&c, "admin_token"),
+            ),
+            Err(_) => (String::new(), String::new()),
+        }
+    })
+    .await
+    .unwrap_or((String::new(), String::new()));
+    if ics.trim().is_empty() && admin.trim().is_empty() {
+        return true;
+    }
+    let t = token.unwrap_or_default();
+    (!ics.trim().is_empty() && t == ics.trim()) || (!admin.trim().is_empty() && t == admin.trim())
+}
+
+fn ics_response(body: String, filename: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, format!("inline; filename=\"{}\"", filename))
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn task_ics_ep(AxPath(id): AxPath<i64>, Query(q): Q) -> Response {
+    let token = q.get("token").cloned();
+    if !ics_allowed(token).await {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Body::from("invalid token"))
+            .unwrap();
+    }
+    let (def_from, def_to) = workday_core::ics::default_range();
+    let from = q.get("from").cloned().filter(|s| !s.is_empty()).unwrap_or(def_from);
+    let to = q.get("to").cloned().filter(|s| !s.is_empty()).unwrap_or(def_to);
+    let r = tokio::task::spawn_blocking(move || {
+        let c = workday_core::db::connect().map_err(|e| e.to_string())?;
+        workday_core::ics::task_ics(&c, id, &from, &to)
+    })
+    .await;
+    match r {
+        Ok(Ok(body)) => ics_response(body, &format!("task-{}.ics", id)),
+        Ok(Err(e)) => Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Body::from(e))
+            .unwrap(),
+        Err(e) => Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from(e.to_string()))
+            .unwrap(),
+    }
+}
+
+async fn person_ics_ep(AxPath(id): AxPath<i64>, Query(q): Q) -> Response {
+    let token = q.get("token").cloned();
+    if !ics_allowed(token).await {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Body::from("invalid token"))
+            .unwrap();
+    }
+    let (def_from, def_to) = workday_core::ics::default_range();
+    let from = q.get("from").cloned().filter(|s| !s.is_empty()).unwrap_or(def_from);
+    let to = q.get("to").cloned().filter(|s| !s.is_empty()).unwrap_or(def_to);
+    let r = tokio::task::spawn_blocking(move || {
+        let c = workday_core::db::connect().map_err(|e| e.to_string())?;
+        workday_core::ics::person_ics(&c, id, &from, &to)
+    })
+    .await;
+    match r {
+        Ok(Ok(body)) => ics_response(body, &format!("person-{}.ics", id)),
+        Ok(Err(e)) => Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Body::from(e))
+            .unwrap(),
+        Err(e) => Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from(e.to_string()))
+            .unwrap(),
+    }
+}
+
+async fn monthly_report_ep(Query(q): Q) -> Response {
+    let now = workday_core::clock::now();
+    let year = arg_i(&q, "year").filter(|y| *y > 0).unwrap_or(now.year() as i64) as i32;
+    let month = arg_i(&q, "month")
+        .filter(|m| (1..=12).contains(m))
+        .unwrap_or(now.month() as i64) as u32;
+    let r = tokio::task::spawn_blocking(move || {
+        let c = workday_core::db::connect().map_err(|e| e.to_string())?;
+        workday_core::report::monthly_xlsx(&c, year, month)
+    })
+    .await;
+    let name = format!("report-{:04}-{:02}.xlsx", year, month);
+    match r {
+        Ok(Ok(b)) => file_response(
+            b,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            &name,
+        ),
+        Ok(Err(e)) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({ "error": e }),
+        ),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+async fn all_persons_get() -> Response {
+    with_conn(|c| Ok(workday_core::handlers::all_persons(c))).await
+}
+
+async fn requests_get(Query(q): Q) -> Response {
+    let st = arg(&q, "status");
+    with_conn(move |c| {
+        let s = if st.is_empty() { None } else { Some(st.as_str()) };
+        workday_core::requests::list(c, s)
+    })
+    .await
+}
+
+async fn request_create(
+    Extension(ident): Extension<Identity>,
+    axum::Json(b): axum::Json<Value>,
+) -> Response {
+    let actor = if ident.username.is_empty() {
+        "anonymous".to_string()
+    } else {
+        ident.username.clone()
+    };
+    with_conn(move |c| workday_core::requests::create(c, &b, &actor)).await
+}
+
+async fn request_approve(
+    AxPath(id): AxPath<i64>,
+    Extension(ident): Extension<Identity>,
+    axum::Json(b): axum::Json<Value>,
+) -> Response {
+    let note = sarg(&b, "note");
+    let actor = ident.username.clone();
+    with_conn_audit(
+        "审批申请",
+        format!("通过申请 #{}", id),
+        &["schedules", "attendance"],
+        move |c| workday_core::requests::review(c, id, true, &note, &actor),
+    )
+    .await
+}
+
+async fn request_reject(
+    AxPath(id): AxPath<i64>,
+    Extension(ident): Extension<Identity>,
+    axum::Json(b): axum::Json<Value>,
+) -> Response {
+    let note = sarg(&b, "note");
+    let actor = ident.username.clone();
+    with_conn(move |c| workday_core::requests::review(c, id, false, &note, &actor)).await
+}
+
+async fn request_cancel(AxPath(id): AxPath<i64>, Extension(ident): Extension<Identity>) -> Response {
+    let actor = ident.username.clone();
+    with_conn(move |c| workday_core::requests::cancel(c, id, &actor)).await
 }
 
 async fn healthz() -> Response {
@@ -1767,7 +1976,15 @@ pub async fn serve(host: &str, port: u16, static_dir: std::path::PathBuf) -> Res
         .route("/api/rosters/:id/persons/import", post(roster_import))
         .route("/api/rosters/:id/persons/export", get(export_persons_ep))
         .route("/api/templates/persons.csv", get(persons_template))
-        .route("/api/persons", post(persons_post))
+        .route("/api/persons", get(all_persons_get).post(persons_post))
+        .route("/api/ics/token", post(ics_token_ep))
+        .route("/api/tasks/:id/calendar.ics", get(task_ics_ep))
+        .route("/api/persons/:id/calendar.ics", get(person_ics_ep))
+        .route("/api/reports/monthly", get(monthly_report_ep))
+        .route("/api/requests", get(requests_get).post(request_create))
+        .route("/api/requests/:id/approve", post(request_approve))
+        .route("/api/requests/:id/reject", post(request_reject))
+        .route("/api/requests/:id/cancel", post(request_cancel))
         .route("/api/persons/:id", put(persons_put).delete(persons_del))
         .route("/api/persons/:id/restore", post(persons_restore))
         .route("/api/tasks", get(tasks_get).post(tasks_post))

@@ -334,7 +334,7 @@ const state = {
   month: currentMonth(),
   attendanceDate: today(),
   statsYear: new Date().getFullYear(),
-  statsMonth: 0,
+  statsMonth: new Date().getMonth() + 1,
   attClosed: {},
   statsClosed: {},
   statsGroups: null,
@@ -463,6 +463,7 @@ function renderTab(name) {
   else if (name === 'roster') renderRoster();
   else if (name === 'perms') renderPerms();
   else if (name === 'attendance') renderAttendance();
+  else if (name === 'requests') renderRequests();
   else if (name === 'calendar') renderCalendarTab();
   else if (name === 'stats') renderStats();
   else if (name === 'settings') renderSettings();
@@ -1139,6 +1140,7 @@ function renderSchedule() {
     '<label class="chk"><input type="checkbox" id="sch-inc"> 从指定日期开始</label>' +
     '<input type="date" id="sch-from" min="' + minFrom() + '" value="' + defaultFrom() + '" style="width:132px">' +
     '<button class="btn" onclick="undoLast()" title="撤销最近一次排班/考勤/人员等修改">撤销</button>' +
+    (currentRole() === 'viewer' ? '' : '<button class="btn" onclick="openIcsModal()">订阅日历</button>') +
     '<button class="btn" onclick="printSchedule()">打印</button>' +
     '<button class="btn" onclick="exportScheduleXlsx()">导出 Excel</button>' +
     '<button class="btn primary" onclick="doGenerate()">重新生成排班</button>' +
@@ -1712,6 +1714,41 @@ function exportScheduleXlsx() {
   dl('/api/tasks/' + state.scheduleTaskId + '/schedule/export?year=' +
     Number(parts[0]) + '&month=' + Number(parts[1]), 'schedule.xlsx');
 }
+async function openIcsModal() {
+  if (!state.scheduleTaskId) { toast('请先打开一个排班表', true); return; }
+  try {
+    const r = await post('/api/ics/token', {});
+    const d = new Date();
+    const from = today();
+    const t2 = new Date(d.getTime() + 120 * 86400000);
+    const to = t2.getFullYear() + '-' + pad2(t2.getMonth() + 1) + '-' + pad2(t2.getDate());
+    const url = location.origin + '/api/tasks/' + state.scheduleTaskId + '/calendar.ics?token=' +
+      encodeURIComponent(r.token) + '&from=' + from + '&to=' + to;
+    openModal('订阅日历',
+      '<div class="muted">把下面的地址添加到手机日历 / Outlook 的「订阅日历」，即可自动同步排班（只读）。</div>' +
+      '<div class="form-row" style="margin-top:12px"><input id="ics-url" readonly value="' + esc(url) + '" style="flex:1;min-width:340px" onclick="this.select()">' +
+      '<button class="btn primary small" onclick="copyIcsUrl()">复制</button></div>' +
+      '<div class="muted" style="margin-top:8px">范围：' + from + ' ~ ' + to + '（可修改地址里的 from/to）。</div>' +
+      '<div class="muted">个人订阅：把地址中的 /api/tasks/' + state.scheduleTaskId + ' 换成 /api/persons/人员ID。</div>');
+  } catch (e) { toast(e.message, true); }
+}
+function copyIcsUrl() {
+  const el = $('#ics-url');
+  if (!el) return;
+  el.select();
+  const done = function () { toast('地址已复制'); };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(done).catch(function () { document.execCommand('copy'); done(); });
+  } else { document.execCommand('copy'); done(); }
+}
+function exportMonthlyReport() {
+  let y = state.statsYear;
+  let m = state.statsMonth;
+  const d = new Date();
+  if (!y) { y = d.getFullYear(); m = d.getMonth() + 1; }
+  if (!m) { m = d.getMonth() + 1; }
+  dl('/api/reports/monthly?year=' + y + '&month=' + m, 'report-' + y + '-' + pad2(m) + '.xlsx');
+}
 function exportStatsXlsx() {
   const y = state.statsYear;
   const m = (y !== 0 && state.statsMonth) ? state.statsMonth : 0;
@@ -2093,6 +2130,10 @@ function renderSettings() {
   const avoidRepeat = ((state.meta.settings || {}).avoid_repeat_slot || '1') === '1';
   const lockPast = ((state.meta.settings || {}).lock_past || '1') === '1';
   const coverWin = String((state.meta.settings || {}).cover_window || '2');
+  const limRest = String((state.meta.settings || {}).min_rest_hours || '0');
+  const limConsec = String((state.meta.settings || {}).max_consecutive_days || '0');
+  const limShifts = String((state.meta.settings || {}).max_month_shifts || '0');
+  const limHours = String((state.meta.settings || {}).max_month_hours || '0');
   let wopts = '';
   [1, 2, 3, 6, 12].forEach(function (n) {
     wopts += '<option value="' + n + '"' + (coverWin === String(n) ? ' selected' : '') + '>近 ' + n + ' 个月</option>';
@@ -2126,7 +2167,13 @@ function renderSettings() {
     '<div style="margin-top:12px"><label>顶班参考窗口</label> ' +
     '<select id="cover-window" onchange="setCoverWindow(this.value)">' + wopts + '</select> ' +
     '<span class="muted">顶班建议按窗口内的工作量排序（越少越优先）</span></div>' +
-    '<div class="muted" style="margin-top:6px">默认「近 2 个月」：只看最近两个月的排班与考勤，更贴近当前负担；选「按自然年」则与旧行为一致。</div></div>';
+    '<div class="muted" style="margin-top:6px">默认「近 2 个月」：只看最近两个月的排班与考勤，更贴近当前负担；选「按自然年」则与旧行为一致。</div>' +
+    '<div style="margin-top:12px"><label>排班约束</label> ' +
+    '最小休息 <input type="number" id="lim-rest" min="0" max="24" value="' + esc(limRest) + '" style="width:70px" onchange="saveLimit(\'min_rest_hours\',this.value)"> 小时 ' +
+    '最大连续 <input type="number" id="lim-consec" min="0" max="60" value="' + esc(limConsec) + '" style="width:70px" onchange="saveLimit(\'max_consecutive_days\',this.value)"> 天 ' +
+    '月班次上限 <input type="number" id="lim-shifts" min="0" max="1000" value="' + esc(limShifts) + '" style="width:80px" onchange="saveLimit(\'max_month_shifts\',this.value)"> 班 ' +
+    '月工时上限 <input type="number" id="lim-hours" min="0" max="1000" value="' + esc(limHours) + '" style="width:80px" onchange="saveLimit(\'max_month_hours\',this.value)"> 小时</div>' +
+    '<div class="muted" style="margin-top:6px">0 = 不限制；约束同时作用于自动排班与手工指派/顶班。</div></div>';
   const showDis = ((state.meta.settings || {}).show_disabled || '0') === '1';
   h += '<div class="card"><h3>人员显示</h3>' +
     '<label class="ck"><input type="checkbox" id="show-disabled"' + (showDis ? ' checked' : '') +
@@ -2516,6 +2563,20 @@ async function loadCalendar() {
     box.innerHTML = '<span class="muted">读取失败：' + esc(e.message) + '</span>';
   }
 }
+async function saveLimit(key, val) {
+  if (!requireAdmin(function () { saveLimit(key, val); })) return;
+  const n = parseInt(val, 10);
+  if (!(n >= 0)) { toast('请输入非负整数', true); renderSettings(); return; }
+  try {
+    const body = {};
+    body[key] = String(n);
+    await put('/api/settings', body);
+    state.meta.settings[key] = String(n);
+    toast('已保存');
+    renderSettings();
+  } catch (e) { toast(e.message, true); }
+}
+
 async function saveCalSetting(key, val) {
   if (!requireAdmin(function () { saveCalSetting(key, val); })) return;
   try {
@@ -2965,6 +3026,129 @@ function attGotoToday() {
   state.attendanceDate = today();
   renderAttendance();
 }
+const REQ_STATUS = { pending: '待审批', approved: '已通过', rejected: '已拒绝', cancelled: '已撤销' };
+function reqStatusTag(st) {
+  const color = { pending: '#b45309', approved: '#2e7d32', rejected: '#c62828', cancelled: '#777' }[st] || '#555';
+  return '<span style="color:' + color + '">' + esc(REQ_STATUS[st] || st) + '</span>';
+}
+function renderRequests() {
+  const el = $('#tab-requests');
+  if (!el) return;
+  const canReview = currentRole() === 'admin' || currentRole() === 'scheduler';
+  el.innerHTML = '<div class="toolbar"><h3>请假与换班</h3>' +
+    '<select id="req-status" onchange="loadRequests()">' +
+    '<option value="pending">待审批</option><option value="">全部</option>' +
+    '<option value="approved">已通过</option><option value="rejected">已拒绝</option></select>' +
+    '<span class="spacer"></span>' +
+    '<button class="btn primary" onclick="openRequestModal()">+ 新建申请</button></div>' +
+    '<div id="req-body"><div class="card muted">加载中…</div></div>';
+  loadRequests();
+}
+async function loadRequests() {
+  const box = $('#req-body');
+  if (!box) return;
+  const st = ($('#req-status') || {}).value || '';
+  try {
+    const list = await get('/api/requests' + (st ? '?status=' + encodeURIComponent(st) : ''));
+    if (!list.length) { box.innerHTML = '<div class="card muted">暂无申请</div>'; return; }
+    const canReview = currentRole() === 'admin' || currentRole() === 'scheduler';
+    box.innerHTML = '<div class="card"><table class="mini"><thead><tr><th>时间</th><th>类型</th><th>人员</th><th>日期</th><th>详情</th><th>状态</th><th>操作</th></tr></thead><tbody>' +
+      list.map(function (x) {
+        let detail = x.kind === 'leave'
+          ? ('请假：' + (x.att_kind_label || x.att_kind))
+          : ('换班：与 ' + (x.target_person_name || '?'));
+        if (x.reason) detail += ' · ' + x.reason;
+        if (x.review_note) detail += '（审批备注：' + x.review_note + '）';
+        const ops = [];
+        if (x.status === 'pending' && canReview) {
+          ops.push('<a class="link" href="javascript:void 0" onclick="approveRequest(' + x.id + ')">通过</a>');
+          ops.push('<a class="link" href="javascript:void 0" style="color:#c62828" onclick="rejectRequest(' + x.id + ')">拒绝</a>');
+          ops.push('<a class="link" href="javascript:void 0" onclick="cancelRequest(' + x.id + ')">撤销</a>');
+        } else if (x.status === 'pending') {
+          ops.push('<span class="muted">待管理员审批</span>');
+        }
+        return '<tr><td>' + esc(x.created_at) + '</td><td>' + (x.kind === 'leave' ? '请假' : '换班') + '</td>' +
+          '<td>' + esc(x.person_name) + '</td><td>' + esc(x.date) + '</td><td>' + esc(detail) + '</td>' +
+          '<td>' + reqStatusTag(x.status) + '</td><td>' + ops.join(' ') + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+  } catch (e) { box.innerHTML = '<div class="card error-text">' + esc(e.message) + '</div>'; }
+}
+async function openRequestModal() {
+  let persons = [];
+  try { persons = await get('/api/persons'); } catch (e) { toast(e.message, true); return; }
+  if (!persons.length) { toast('还没有人员，请先录入名单', true); return; }
+  const popts = persons.map(function (p) {
+    return '<option value="' + p.id + '">' + esc(p.name) + (p.code ? '（' + esc(p.code) + '）' : '') + ' · ' + esc(p.roster_name) + '</option>';
+  }).join('');
+  const kopts = attKindList().filter(function (k) { return k.unavailable; }).map(function (k) {
+    return '<option value="' + esc(k.kind) + '">' + esc(k.label) + '</option>';
+  }).join('') || '<option value="a">事假</option>';
+  openModal('新建申请',
+    '<div class="form-row"><label style="min-width:80px">类型</label>' +
+    '<select id="rq-kind" onchange="toggleReqKind()"><option value="leave">请假</option><option value="swap">换班</option></select></div>' +
+    '<div class="form-row"><label style="min-width:80px">人员</label><select id="rq-person">' + popts + '</select></div>' +
+    '<div class="form-row"><label style="min-width:80px">日期</label><input type="date" id="rq-date"></div>' +
+    '<div class="form-row" id="rq-leave-row"><label style="min-width:80px">假别</label><select id="rq-att">' + kopts + '</select></div>' +
+    '<div class="form-row" id="rq-swap-row" style="display:none"><label style="min-width:80px">换班对象</label><select id="rq-target">' + popts + '</select></div>' +
+    '<div class="form-row"><label style="min-width:80px">原因</label><input id="rq-reason" style="min-width:260px" placeholder="选填"></div>' +
+    '<div class="m-foot"><button class="btn" onclick="closeModal()">取消</button>' +
+    '<button class="btn primary" onclick="submitRequest()">提交</button></div>');
+  setTimeout(function () { const d = $('#rq-date'); if (d) d.value = today(); }, 30);
+}
+function toggleReqKind() {
+  const k = ($('#rq-kind') || {}).value;
+  const leave = $('#rq-leave-row');
+  const swap = $('#rq-swap-row');
+  if (leave) leave.style.display = k === 'leave' ? '' : 'none';
+  if (swap) swap.style.display = k === 'swap' ? '' : 'none';
+}
+async function submitRequest() {
+  const kind = ($('#rq-kind') || {}).value || 'leave';
+  const body = {
+    kind: kind,
+    person_id: Number(($('#rq-person') || {}).value),
+    date: (($('#rq-date') || {}).value || '').trim(),
+    reason: (($('#rq-reason') || {}).value || '').trim(),
+  };
+  if (!body.date) { toast('请选择日期', true); return; }
+  if (kind === 'leave') body.att_kind = ($('#rq-att') || {}).value || 'a';
+  else body.target_person_id = Number(($('#rq-target') || {}).value);
+  try {
+    await post('/api/requests', body);
+    closeModal();
+    toast('申请已提交，等待审批');
+    renderRequests();
+  } catch (e) { toast(e.message, true); }
+}
+async function approveRequest(id) {
+  try {
+    const r = await post('/api/requests/' + id + '/approve', {});
+    if (r.needs_cover && r.needs_cover.length) {
+      openModal('已通过：需要顶班',
+        '<div class="muted">该人员以下班次需要安排顶班：</div>' +
+        '<div class="card" style="margin-top:10px"><table class="mini"><thead><tr><th>日期</th><th>任务</th><th>时段</th><th>岗位</th></tr></thead><tbody>' +
+        r.needs_cover.map(function (x) {
+          return '<tr><td>' + esc(x.date || '') + '</td><td>' + esc(x.task_name) + '</td><td>' + esc(x.start + '-' + x.end) + '</td><td>' + esc(x.position_name) + '</td></tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<div class="muted" style="margin-top:8px">可到「考勤与顶班」页安排顶班。</div>' +
+        '<div class="m-foot"><button class="btn primary" onclick="closeModal()">知道了</button></div>');
+    } else {
+      toast('已通过');
+    }
+    loadRequests();
+  } catch (e) { toast(e.message, true); }
+}
+async function rejectRequest(id) {
+  const note = window.prompt('拒绝原因（选填）：') || '';
+  try { await post('/api/requests/' + id + '/reject', { note: note }); toast('已拒绝'); loadRequests(); }
+  catch (e) { toast(e.message, true); }
+}
+async function cancelRequest(id) {
+  if (!confirm('撤销这条申请？')) return;
+  try { await post('/api/requests/' + id + '/cancel', {}); toast('已撤销'); loadRequests(); }
+  catch (e) { toast(e.message, true); }
+}
+
 function renderAttendance() {
   const el = $('#tab-attendance');
   el.innerHTML =
@@ -3352,11 +3536,13 @@ function renderStats() {
   }
   el.innerHTML =
     '<div class="toolbar"><label>统计时间</label>' +
-    '<select onchange="state.statsYear=Number(this.value);state.statsMonth=0;renderStats()">' + yopts + '</select>' +
+    '<select onchange="state.statsYear=Number(this.value); if(!state.statsYear){state.statsMonth=0;} else if(!state.statsMonth){state.statsMonth=new Date().getMonth()+1;} renderStats()">' + yopts + '</select>' +
     '<select ' + (yearAll ? 'disabled ' : '') + 'onchange="state.statsMonth=Number(this.value);renderStats()">' + mopts + '</select>' +
     '<span class="muted">范围：' + esc(statsRangeLabel()) + ' · 总分数 = ' + esc(weightHint()) + '</span>' +
     '<span class="spacer"></span>' +
-    '<button class="btn" onclick="exportStatsXlsx()">导出 Excel</button></div>' +
+    '<button class="btn" onclick="exportStatsXlsx()">导出 Excel</button>' +
+    ((currentRole() === 'admin' || currentRole() === 'scheduler') ? '<button class="btn primary" onclick="exportMonthlyReport()">导出月报</button>' : '') +
+    '</div>' +
     '<div id="stats-body"><div class="card">加载中…</div></div>';
   loadStats();
 }

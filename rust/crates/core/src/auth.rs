@@ -4,6 +4,7 @@ use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub const ROLES: &[&str] = &["admin", "scheduler", "viewer"];
 pub const SESSION_DAYS: i64 = 7;
@@ -187,7 +188,7 @@ pub fn list_users(conn: &Connection) -> Value {
              FROM users ORDER BY id",
         )
         .unwrap();
-    let rows: Vec<Value> = st
+    let mut rows: Vec<Value> = st
         .query_map([], |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
@@ -201,7 +202,41 @@ pub fn list_users(conn: &Connection) -> Value {
         .unwrap()
         .flatten()
         .collect();
+    let mut scopes: HashMap<i64, Vec<i64>> = HashMap::new();
+    if let Ok(mut st2) = conn.prepare("SELECT user_id, roster_id FROM user_rosters ORDER BY roster_id") {
+        if let Ok(it) = st2.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+            for (u, rid) in it.flatten() {
+                scopes.entry(u).or_default().push(rid);
+            }
+        }
+    }
+    for row in rows.iter_mut() {
+        let uid = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ids = scopes.remove(&uid).unwrap_or_default();
+        if let Some(o) = row.as_object_mut() {
+            o.insert("rosters".to_string(), json!(ids));
+        }
+    }
     json!(rows)
+}
+
+pub fn set_user_rosters(conn: &Connection, uid: i64, ids: &[i64]) -> Result<(), String> {
+    let exists: i64 = conn
+        .query_row("SELECT COUNT(*) FROM users WHERE id=?1", params![uid], |r| r.get(0))
+        .unwrap_or(0);
+    if exists == 0 {
+        return Err("用户不存在".to_string());
+    }
+    conn.execute("DELETE FROM user_rosters WHERE user_id=?1", params![uid])
+        .map_err(|e| e.to_string())?;
+    for rid in ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO user_rosters(user_id, roster_id) VALUES(?1, ?2)",
+            params![uid, rid],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn active_admin_count(conn: &Connection) -> i64 {

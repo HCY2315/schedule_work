@@ -31,6 +31,8 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("max_month_shifts", "0"),
     ("max_month_hours", "0"),
     ("ics_token", ""),
+    ("backup_mirror_dir", ""),
+    ("roster_scope_enabled", "0"),
 ];
 
 pub const DEFAULT_PERMISSIONS: &[&str] = &["消防", "电工", "急救", "驾驶", "厨师"];
@@ -163,6 +165,11 @@ CREATE TABLE IF NOT EXISTS users(
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     last_login TEXT
+);
+CREATE TABLE IF NOT EXISTS user_rosters(
+    user_id INTEGER NOT NULL,
+    roster_id INTEGER NOT NULL,
+    PRIMARY KEY(user_id, roster_id)
 );
 CREATE TABLE IF NOT EXISTS sessions(
     token TEXT PRIMARY KEY,

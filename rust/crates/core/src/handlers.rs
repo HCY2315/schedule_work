@@ -431,6 +431,12 @@ pub fn put_settings(conn: &Connection, body: &Value) -> Res {
                 return err("night_weight 只能取 0~9");
             }
             sv = n.to_string();
+        } else if k == "backup_mirror_dir" {
+            let p = sv.trim();
+            if !p.is_empty() && !p.starts_with('/') {
+                return err("backup_mirror_dir 应为绝对路径（如 /mnt/nas/workday-backup），留空=关闭");
+            }
+            sv = p.to_string();
         } else if k == "min_rest_hours" {
             let n: i64 = sv.trim().parse().unwrap_or(-1);
             if !(0..=24).contains(&n) {

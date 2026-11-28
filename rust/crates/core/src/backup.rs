@@ -1,6 +1,7 @@
 //! 数据库自动备份：`VACUUM INTO` 生成一致性快照，按数量保留最近的若干份。
 
 use rusqlite::Connection;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub fn backup_dir() -> PathBuf {
@@ -81,10 +82,70 @@ fn run_with(
     Ok(Some(path))
 }
 
+/// 把备份复制到异地目录（如挂载的 NAS），并按数量保留。
+pub fn copy_to_mirror(file: &std::path::Path, mirror: &std::path::Path, keep: usize) -> Result<(), String> {
+    std::fs::create_dir_all(mirror).map_err(|e| format!("创建异地备份目录失败: {e}"))?;
+    let name = match file.file_name() {
+        Some(n) => n.to_owned(),
+        None => return Err("备份文件名异常".to_string()),
+    };
+    std::fs::copy(file, mirror.join(&name)).map_err(|e| format!("复制到异地目录失败: {e}"))?;
+    let keep = keep.max(1);
+    let files = list(mirror);
+    if files.len() > keep {
+        for (n, _, _) in files.iter().skip(keep) {
+            let _ = std::fs::remove_file(mirror.join(n));
+        }
+    }
+    Ok(())
+}
+
+/// 校验备份是否可打开且完整。
+pub fn verify(dir: &std::path::Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (name, size, mtime) in list(dir) {
+        let path = dir.join(&name);
+        let (ok, err, tables) = match Connection::open(&path) {
+            Ok(c) => {
+                let r: rusqlite::Result<String> =
+                    c.query_row("PRAGMA integrity_check", [], |r| r.get(0));
+                let n: i64 = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                match r {
+                    Ok(s) if s == "ok" => (true, String::new(), n),
+                    Ok(s) => (false, s, n),
+                    Err(e) => (false, e.to_string(), n),
+                }
+            }
+            Err(e) => (false, e.to_string(), 0),
+        };
+        out.push(json!({
+            "name": name, "size": size, "mtime": mtime,
+            "ok": ok, "error": err, "tables": tables
+        }));
+    }
+    out
+}
+
 /// 生产入口：打开数据库连接后备份。
 pub fn run_once(dir: &Path, keep: usize, manual: bool) -> Result<Option<PathBuf>, String> {
     let conn = crate::db::connect().map_err(|e| e.to_string())?;
-    run_with(&conn, dir, keep, manual)
+    let out = run_with(&conn, dir, keep, manual)?;
+    if let Some(path) = &out {
+        let mirror = crate::db::get_setting_uncached(&conn, "backup_mirror_dir");
+        let mirror = mirror.trim();
+        if !mirror.is_empty() {
+            if let Err(e) = copy_to_mirror(path, Path::new(mirror), keep) {
+                eprintln!("[WARN] 异地备份失败: {}", e);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 用指定备份还原当前数据库（先做一次安全备份）。

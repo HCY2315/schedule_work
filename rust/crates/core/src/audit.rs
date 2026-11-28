@@ -194,6 +194,38 @@ fn json_to_sql(v: &Value) -> rusqlite::types::Value {
     }
 }
 
+/// 直接带操作人/IP 记录（用于登录、登出等无事务场景）。
+pub fn record_as(
+    conn: &Connection,
+    action: &str,
+    label: &str,
+    changes: &Value,
+    actor: &str,
+    ip: &str,
+) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO audit(ts, action, label, changes, undone, actor, ip) VALUES(?1,?2,?3,?4,0,?5,?6)",
+        params![
+            crate::clock::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            action,
+            label,
+            changes.to_string(),
+            actor,
+            ip
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    let keep = crate::db::get_setting_uncached(conn, "audit_keep")
+        .trim()
+        .parse::<i64>()
+        .unwrap_or(5000)
+        .clamp(10, 100_000);
+    if id > keep {
+        conn.execute("DELETE FROM audit WHERE id <= ?1", params![id - keep])?;
+    }
+    Ok(id)
+}
+
 /// 请求完成后补充操作人/IP（由服务端中间件调用）。
 pub fn set_actor(conn: &Connection, id: i64, actor: &str, ip: &str) {
     let _ = conn.execute(

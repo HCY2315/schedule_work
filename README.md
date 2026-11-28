@@ -177,7 +177,7 @@
 
 #### FR-25 运维增强
 - **Webhook 节流**：4 秒内多次写操作合并为一条通知；失败只记日志，不影响操作；设置页可看最近投递结果。
-- **备份还原（高危二次确认）**：备份列表「还原」需**完整输入备份文件名 + 重新输入管理员口令**；必须先设置口令；还原前自动再备份一次当前数据；还原会同时恢复备份当时的访问口令。
+- **备份还原（高危二次确认）**：备份列表「还原」需**完整输入备份文件名 + 重新输入管理员口令**；必须先设置口令；还原前自动再备份一次当前数据；还原会同时恢复备份当时的访问口令。备份卡片支持配置异地目录与「校验备份」（完整性检查）。
 - **全量导出**：一键导出 JSON（所有表，不含口令），用于归档/迁移。
 - **场景撤销**：应用场景后可一键恢复到应用前的周末规则/系数与各排班表策略。
 - **口令限速**：同一 IP 连续输错 8 次，锁定 5 分钟。
@@ -207,7 +207,8 @@
 - **登录**：用户名+密码 → 会话 token（7 天）；`POST /api/login`、`/api/logout`、`GET /api/me`。
 - **首次初始化**：没有任何用户且未设旧口令时进入「待初始化」，页面顶部可「创建管理员」（`POST /api/setup`）。
 - **迁移**：若库里已有旧 `admin_token` 且还没有用户，首次启动会自动创建 `admin` 用户（密码=旧口令）。
-- **审计操作人**：审计记录新增 `actor`/`ip`，操作记录页显示"谁改的"。
+- **审计操作人**：审计记录新增 `actor`/`ip`，操作记录页显示"谁改的"；登录、退出、初始化、修改设置、用户管理、场景应用/保存均会记录（登录失败也会记录来源 IP）。
+- **按名单授权**：设置项 `roster_scope_enabled=1` 后，非管理员账号只能看到 `user_rosters` 分配给自己的名单及其排班表/人员；跨名单的任务/人员/特殊时段接口返回 403；统计、考勤、报表、日历、备份、审计、设置、用户管理在该模式下仅管理员可用。用户管理每行「名单」可勾选授权范围。
 - 旧 `admin_token` 仍保留为兼容/脚本令牌（写操作带 `X-Admin-Token`），但页面统一走账号登录。
 
 #### FR-24 只读与登录
@@ -278,6 +279,7 @@
 - **NFR-14 多用户鉴权**：未登录可查看；写操作按角色放行（admin/scheduler/viewer）。页面登录走会话 token（`X-Session-Token`），旧 `admin_token` 作为兼容令牌保留。未初始化（无用户且无旧口令）时为开放模式，顶部提示创建管理员。
 - **NFR-15 审计与撤销**：排班调整、顶班、考勤、人员变更等写操作在事务内做行级前后快照，记录到 `audit` 表；支持按记录撤销（只回滚该次改动的行），并标记 `undone` 防重复撤销。
 - **NFR-16 自动备份**：服务启动后每小时检查一次，每天自动 `VACUUM INTO` 到数据库同级的 `backups/`，按 `backup_keep` 保留最近若干份；设置页可查看/下载/立即备份。
+- **NFR-21 异地备份与校验**：设置 `backup_mirror_dir`（绝对路径，通常挂载 NAS）后，每次备份会同步复制到该目录并按同一 `backup_keep` 裁剪；`POST /api/backup/verify` 逐一打开本地与异地备份执行 `PRAGMA integrity_check`，返回文件、大小、表数量与损坏原因。
 - **NFR-17 主动通知**：配置 `webhook_url` 后推送文本通知，**4 秒内的多次变更会合并成一条**，避免刷屏；**自动适配企业微信 / 钉钉 / 飞书** 群机器人格式；最近 200 次投递结果可在设置页查看（`/api/webhook/logs`）。
 - **NFR-18 下载鉴权**：口令启用后，完整数据库备份与 Excel 导出同样需要口令（前端用带鉴权的 fetch 下载，无口令时弹窗输入）。
 - **NFR-19 审计留存**：`audit_keep` 控制操作日志保留条数（默认 5000），超出自动清理最旧记录。
@@ -311,7 +313,7 @@
 **说明**
 - `perm_ids` 以 JSON 字符串存储（如 `[1,2,3]`）。
 - `att_kinds` 是「考勤类型」的唯一运行期来源，`normal` 恒存在。
-- `settings` 用于运行期可调规则（`multi_shift`：允许多班次，默认 `1`；`show_disabled`：人员列表是否显示已停用者，默认 `0`；`cover_multi_shift`：顶班允许一人一天多班，默认 `0`；`avoid_repeat_slot`：同任务不连续两天同班次，默认 `1`；`admin_token`：写操作管理员口令，默认空=不鉴权；`webhook_url`：主动推送地址，默认空=关闭；`auto_backup`：每日自动备份，默认 `1`；`backup_keep`：备份保留份数，默认 `14`；`audit_keep`：操作日志保留条数，默认 `5000`；`weekend_mode`：`sat_sun`/`alt`/`none`；`weekend_days`：周末是周几（1=周一…7=周日，默认 `6,7`）；`alt_anchor`：大小周“小周”锚点周一；`weight_by_daytype`：是否按日期加权；`weekend_weight`/`holiday_weight`：周末/节假日系数；`holiday_source_url`：在线节假日源，支持 `{year}` 占位；`night_weight`：夜班系数（默认 1.0）；`night_start`/`night_end`：夜班时段（默认 22:00/06:00）；`min_rest_hours`/`max_consecutive_days`/`max_month_shifts`/`max_month_hours`：排班约束（默认 0=不限制）；`ics_token`：ICS 订阅令牌）。口令不会通过接口回显，只返回 `admin_token_set` 标记。**启动时会把缺失的默认键写入 `settings` 表**（`INSERT OR IGNORE`，绝不覆盖你已改动的值）。
+- `settings` 用于运行期可调规则（`multi_shift`：允许多班次，默认 `1`；`show_disabled`：人员列表是否显示已停用者，默认 `0`；`cover_multi_shift`：顶班允许一人一天多班，默认 `0`；`avoid_repeat_slot`：同任务不连续两天同班次，默认 `1`；`admin_token`：写操作管理员口令，默认空=不鉴权；`webhook_url`：主动推送地址，默认空=关闭；`auto_backup`：每日自动备份，默认 `1`；`backup_keep`：备份保留份数，默认 `14`；`audit_keep`：操作日志保留条数，默认 `5000`；`weekend_mode`：`sat_sun`/`alt`/`none`；`weekend_days`：周末是周几（1=周一…7=周日，默认 `6,7`）；`alt_anchor`：大小周“小周”锚点周一；`weight_by_daytype`：是否按日期加权；`weekend_weight`/`holiday_weight`：周末/节假日系数；`holiday_source_url`：在线节假日源，支持 `{year}` 占位；`night_weight`：夜班系数（默认 1.0）；`night_start`/`night_end`：夜班时段（默认 22:00/06:00）；`min_rest_hours`/`max_consecutive_days`/`max_month_shifts`/`max_month_hours`：排班约束（默认 0=不限制）；`ics_token`：ICS 订阅令牌；`backup_mirror_dir`：异地备份目录（绝对路径，默认空=关闭）；`roster_scope_enabled`：按名单授权开关，默认 `0`）。口令不会通过接口回显，只返回 `admin_token_set` 标记。**启动时会把缺失的默认键写入 `settings` 表**（`INSERT OR IGNORE`，绝不覆盖你已改动的值）。
 - `persons.status` 为软删除标记；旧库在启动时由 `_migrate_persons_soft_delete` **幂等补列**（自动 `ALTER TABLE`），无需手工迁移。
 - 旧库中占位的权限（`A~E`）与类别（`一类~六类`）会在启动时由 `_migrate_rename_placeholders` **幂等改名**为真实名称（消防/电工/急救/驾驶/厨师、管理岗~外包岗）；若目标名称已存在则跳过，不会产生重名。
 - 考勤类型占位名 `A事/B事` 由 `_migrate_att_kind_labels` 在启动时**幂等改名**为 `事假/病假`（仅当旧名存在）。
@@ -330,7 +332,7 @@ REST，JSON 收发。基址 `http://127.0.0.1:8686`。
 |---|---|---|
 | GET | `/api/meta` | 元数据：名单、权限、类别、考勤类型、**设置**等 |
 | GET/POST/PUT | `/api/att_kinds` | 读取/保存考勤类型配置 |
-| GET/POST/PUT | `/api/settings` | 读取/保存全局设置（`multi_shift`、`show_disabled`、`cover_multi_shift`、`avoid_repeat_slot`、`cover_window`、`lock_past`、`admin_token`、`webhook_url`、`auto_backup`、`backup_keep`；未知键报错） |
+| GET/POST/PUT | `/api/settings` | 读取/保存全局设置（`multi_shift`、`show_disabled`、`cover_multi_shift`、`avoid_repeat_slot`、`cover_window`、`lock_past`、`admin_token`、`webhook_url`、`auto_backup`、`backup_keep`、`backup_mirror_dir`、`roster_scope_enabled`；未知键报错） |
 | GET | `/healthz` | 健康探针（含 DB 探测；失败返回 503） |
 | POST | `/api/auth/verify` | 校验旧版访问口令（兼容脚本；正确 200，否则 401） |
 | POST | `/api/login` | 用户名+密码登录，返回会话 token |
@@ -395,6 +397,7 @@ REST，JSON 收发。基址 `http://127.0.0.1:8686`。
 | GET | `/api/tasks/{id}/schedule/export` | **导出排班表**（xlsx；`?year=Y&month=M`） |
 | GET | `/api/backup/download` | **下载数据库快照**（`VACUUM INTO` 一致性备份，`data.db`） |
 | POST | `/api/backup/run` | **立即备份**到 `backups/`（返回文件名） |
+| POST | `/api/backup/verify` | 校验本地/异地备份完整性（`PRAGMA integrity_check`） |
 | GET | `/api/backups` | 备份列表（文件名/大小/修改时间） |
 | GET | `/api/backups/{name}` | 下载指定备份文件 |
 | POST | `/api/webhook/test` | 发送测试推送（返回 `platform/status/detail`；平台错误码会以 502 报错） |

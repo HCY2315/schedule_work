@@ -2212,6 +2212,9 @@ function renderSettings() {
     '<div class="muted" style="margin-top:8px">当前状态：' + (tokSet ? '<b style="color:var(--ok,#2e7d32)">已启用</b>' : '未启用') + '　·　导出 Excel / 下载备份为只读下载，不受口令限制。</div></div>';
   h += '<div class="card"><h3>用户管理</h3>' +
     '<div class="muted">管理员可创建账号：<b>排班员</b>可排班/考勤/日历；<b>只读</b>仅查看。</div>' +
+    '<div class="row-inline" style="margin-top:10px"><label>按名单授权</label>' +
+    '<input type="checkbox" id="scope-enabled" ' + ((((state.meta.settings || {}).roster_scope_enabled || '0') === '1') ? 'checked' : '') + ' onchange="saveScopeEnabled(this.checked)">' +
+    '<span class="muted">开启后，非管理员只能看到分配给自己的名单（在用户行点「名单」配置）</span></div>' +
     '<div class="row-inline" style="margin-top:10px">' +
     '<input id="nu-name" placeholder="用户名" style="width:130px">' +
     '<input id="nu-pass" type="password" placeholder="密码≥6位" style="width:150px">' +
@@ -2236,6 +2239,11 @@ function renderSettings() {
     ' <span class="muted">文件保存在数据库同级的 <code>backups/</code> 目录</span></div>' +
     '<div style="margin-top:10px"><button class="btn" onclick="dl(\'/api/export/full\',\'workday-export.json\')">导出全部数据（JSON）</button>' +
     ' <span class="muted">用于归档或迁移；还原请用下方备份列表的「还原」</span></div>' +
+    '<div class="row-inline" style="margin-top:10px"><label>异地备份目录</label>' +
+    '<input id="backup-mirror" placeholder="/mnt/nas/workday-backup（留空=关闭）" value="' + esc(String((state.meta.settings || {}).backup_mirror_dir || '')) + '" style="width:320px">' +
+    '<button class="btn" onclick="saveBackupMirror()">保存</button>' +
+    '<button class="btn" onclick="verifyBackups()">校验备份</button></div>' +
+    '<div class="muted" style="margin-top:6px">每次备份会同时复制到该目录（建议挂载 NAS）；「校验备份」会逐一打开本地与异地备份做完整性检查。</div>' +
     '<div class="row-inline" style="margin-top:12px">' +
     '<label class="ck"><input type="checkbox" id="auto-backup"' + (autoBk ? ' checked' : '') + ' onchange="toggleAutoBackup(this.checked)"> 自动备份（每日一份）</label>' +
     '<label style="margin-left:18px">保留份数</label> <input type="number" id="backup-keep" min="1" max="365" value="' + esc(keepN) + '" style="width:90px" onchange="setBackupKeep(this.value)">' +
@@ -2706,6 +2714,7 @@ async function loadUsers() {
   if (!box) return;
   try {
     const us = await get('/api/users');
+    state.usersCache = us;
     if (!us.length) { box.innerHTML = '<span class="muted">暂无用户</span>'; return; }
     box.innerHTML = '<table class="mini"><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>最近登录</th><th>操作</th></tr></thead><tbody>' +
       us.map(function (u) {
@@ -2716,12 +2725,48 @@ async function loadUsers() {
         return '<tr><td>' + esc(u.username) + '</td><td>' + roleSel + '</td>' +
           '<td>' + (u.active ? '<span style="color:#2e7d32">启用</span>' : '<span class="muted">停用</span>') + '</td>' +
           '<td>' + esc(u.last_login || '-') + '</td>' +
-          '<td><a class="link" href="javascript:void 0" onclick="resetUserPass(' + u.id + ')">重置密码</a> ' +
+          '<td><a class="link" href="javascript:void 0" onclick="editUserRosters(' + u.id + ')">名单</a> ' +
+          '<a class="link" href="javascript:void 0" onclick="resetUserPass(' + u.id + ')">重置密码</a> ' +
           '<a class="link" href="javascript:void 0" onclick="toggleUserActive(' + u.id + ',' + (u.active ? 'false' : 'true') + ')">' +
           (u.active ? '停用' : '启用') + '</a></td></tr>';
       }).join('') + '</tbody></table>';
   } catch (e) { box.innerHTML = '<span class="muted">读取失败：' + esc(e.message) + '</span>'; }
 }
+async function saveScopeEnabled(on) {
+  try {
+    await put('/api/settings', { roster_scope_enabled: on ? '1' : '0' });
+    state.meta.settings.roster_scope_enabled = on ? '1' : '0';
+    toast(on ? '已开启按名单授权' : '已关闭按名单授权');
+  } catch (e) { toast(e.message, true); }
+}
+async function editUserRosters(id) {
+  const u = (state.usersCache || []).find(function (x) { return x.id === id; });
+  if (!u) return;
+  try {
+    const rosters = await get('/api/rosters');
+    const has = u.rosters || [];
+    const body = rosters.length
+      ? rosters.map(function (r) {
+          return '<label style="display:block;margin:6px 0"><input type="checkbox" class="ur-' + id + '" value="' + r.id + '"' +
+            (has.indexOf(r.id) >= 0 ? ' checked' : '') + '> ' + esc(r.name) + '</label>';
+        }).join('')
+      : '<div class="muted">暂无名单</div>';
+    openModal('名单授权：' + u.username,
+      '<div class="muted" style="margin-bottom:8px">勾选后，该账号在「按名单授权」开启时只能看到这些名单及其排班表/人员。</div>' + body +
+      '<div class="m-foot"><button class="btn" onclick="closeModal()">取消</button>' +
+      '<button class="btn primary" onclick="saveUserRosters(' + id + ')">保存</button></div>');
+  } catch (e) { toast(e.message, true); }
+}
+async function saveUserRosters(id) {
+  const ids = Array.from(document.querySelectorAll('.ur-' + id + ':checked')).map(function (x) { return Number(x.value); });
+  try {
+    await put('/api/users/' + id, { rosters: ids });
+    toast('名单授权已保存');
+    closeModal();
+    loadUsers();
+  } catch (e) { toast(e.message, true); }
+}
+
 async function addUser() {
   const name = (($('#nu-name') || {}).value || '').trim();
   const pass = (($('#nu-pass') || {}).value || '');
@@ -2844,6 +2889,35 @@ function fmtSize(n) {
   if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
   return n + ' B';
 }
+async function saveBackupMirror() {
+  const v = (($('#backup-mirror') || {}).value || '').trim();
+  try {
+    await put('/api/settings', { backup_mirror_dir: v });
+    state.meta.settings.backup_mirror_dir = v;
+    toast(v ? '异地备份已开启' : '异地备份已关闭');
+  } catch (e) { toast(e.message, true); }
+}
+async function verifyBackups() {
+  try {
+    toast('正在校验…');
+    const r = await post('/api/backup/verify', {});
+    const table = function (title, rows) {
+      if (!rows || !rows.length) return '<div class="muted">' + title + '：无备份</div>';
+      return '<h4>' + title + '</h4><table class="mini"><thead><tr><th>文件</th><th>大小</th><th>结果</th><th>说明</th></tr></thead><tbody>' +
+        rows.map(function (x) {
+          return '<tr><td>' + esc(x.name) + '</td><td>' + fmtSize(x.size) + '</td>' +
+            '<td>' + (x.ok ? '<span style="color:#2e7d32">OK</span>' : '<span style="color:#c62828">损坏</span>') + '</td>' +
+            '<td>' + esc(x.error || ('表 ' + x.tables)) + '</td></tr>';
+        }).join('') + '</tbody></table>';
+    };
+    openModal('备份校验',
+      table('本地备份', r.local) +
+      (r.mirror_dir ? '<div style="margin-top:14px">' + table('异地备份（' + esc(r.mirror_dir) + '）', r.mirror) + '</div>' : '') +
+      '<div class="m-foot"><button class="btn primary" onclick="closeModal()">关闭</button></div>',
+      { wide: true });
+  } catch (e) { toast(e.message, true); }
+}
+
 async function backupNow() {
   try { const r = await post('/api/backup/run', {}); toast(r.name ? ('已备份：' + r.name) : '备份完成'); loadBackupList(); }
   catch (e) { toast(e.message, true); }

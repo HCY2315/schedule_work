@@ -453,6 +453,73 @@ fn http_contract_end_to_end() {
     assert_eq!(c, 200, "ICS 应可访问");
     println!("  申请/报表/ICS 权限: OK");
 
+    // 7.6) 按名单授权
+    let (_, ra) = call(&base, "POST", "/api/rosters", Some(&json!({ "name": "A部门" })), Some(&adm), None);
+    let rid_a = ra["id"].as_i64().unwrap();
+    let (_, rb) = call(&base, "POST", "/api/rosters", Some(&json!({ "name": "B部门" })), Some(&adm), None);
+    let rid_b = rb["id"].as_i64().unwrap();
+    let (_, ta) = call(
+        &base, "POST", "/api/tasks",
+        Some(&json!({ "name": "A任务", "roster_id": rid_a,
+            "slots": [{ "start": "08:00", "end": "16:00", "positions": [{ "name": "岗", "perm_ids": [] }] }] })),
+        Some(&adm), None,
+    );
+    let task_a = ta["id"].as_i64().unwrap();
+    let (_, tb) = call(
+        &base, "POST", "/api/tasks",
+        Some(&json!({ "name": "B任务", "roster_id": rid_b,
+            "slots": [{ "start": "08:00", "end": "16:00", "positions": [{ "name": "岗", "perm_ids": [] }] }] })),
+        Some(&adm), None,
+    );
+    let task_b = tb["id"].as_i64().unwrap();
+    let (c, _) = call(
+        &base, "POST", "/api/users",
+        Some(&json!({ "username": "dept", "password": "Dept@123", "role": "scheduler" })),
+        Some(&adm), None,
+    );
+    assert_eq!(c, 200);
+    let (_, ul) = call(&base, "GET", "/api/users", None, Some(&adm), None);
+    let dept_id = ul.as_array().unwrap().iter()
+        .find(|u| u["username"].as_str() == Some("dept"))
+        .and_then(|u| u["id"].as_i64()).unwrap();
+    let (c, _) = call(
+        &base, "PUT", &format!("/api/users/{}", dept_id),
+        Some(&json!({ "rosters": [rid_a] })), Some(&adm), None,
+    );
+    assert_eq!(c, 200, "分配名单");
+    let (c, _) = call(
+        &base, "PUT", "/api/settings",
+        Some(&json!({ "roster_scope_enabled": "1" })), Some(&adm), None,
+    );
+    assert_eq!(c, 200, "开启按名单授权");
+    let (_, ds) = call(&base, "POST", "/api/login", Some(&json!({ "username": "dept", "password": "Dept@123" })), None, None);
+    let dt = ds["token"].as_str().unwrap().to_string();
+    let (c, rs) = call(&base, "GET", "/api/rosters", None, Some(&dt), None);
+    assert_eq!(c, 200);
+    let names: Vec<String> = rs.as_array().unwrap().iter()
+        .filter_map(|r| r["name"].as_str().map(|x| x.to_string())).collect();
+    assert!(names.iter().any(|n| n == "A部门"), "应看到 A 部门: {:?}", names);
+    assert!(!names.iter().any(|n| n == "B部门"), "不应看到 B 部门: {:?}", names);
+    let (c, ts) = call(&base, "GET", "/api/tasks", None, Some(&dt), None);
+    assert_eq!(c, 200);
+    let tids: Vec<i64> = ts.as_array().unwrap().iter().filter_map(|t| t["id"].as_i64()).collect();
+    assert!(tids.contains(&task_a), "应看到 A 任务: {:?}", tids);
+    assert!(!tids.contains(&task_b), "不应看到 B 任务: {:?}", tids);
+    let (c, _) = call(&base, "GET", &format!("/api/tasks/{}", task_b), None, Some(&dt), None);
+    assert_eq!(c, 403, "跨名单任务应 403");
+    let (c, _) = call(&base, "GET", &format!("/api/tasks/{}", task_a), None, Some(&dt), None);
+    assert_eq!(c, 200);
+    let (c, _) = call(&base, "GET", "/api/stats?year=2026&month=12", None, Some(&dt), None);
+    assert_eq!(c, 403, "按名单授权下统计仅管理员");
+    let (c, _) = call(&base, "GET", "/api/attendance?year=2026&month=12", None, Some(&dt), None);
+    assert_eq!(c, 403, "按名单授权下考勤仅管理员");
+    let (c, _) = call(
+        &base, "PUT", "/api/settings",
+        Some(&json!({ "roster_scope_enabled": "0" })), Some(&adm), None,
+    );
+    assert_eq!(c, 200, "关闭按名单授权");
+    println!("  按名单授权: OK");
+
     // 8) 口令限速（最后执行）
     let mut last = 0;
     for _ in 0..10 {

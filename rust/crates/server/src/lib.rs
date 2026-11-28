@@ -5,7 +5,7 @@ use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::Router;
 use chrono::Datelike;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -132,6 +132,15 @@ pub struct Identity {
     pub username: String,
     pub role: String,
     pub ip: String,
+    pub user_id: Option<i64>,
+    pub scoped: bool,
+    pub rosters: Vec<i64>,
+}
+
+impl Identity {
+    fn new(username: String, role: String, ip: String) -> Self {
+        Self { username, role, ip, user_id: None, scoped: false, rosters: Vec::new() }
+    }
 }
 
 fn hdr_str(h: &axum::http::HeaderMap, name: &str) -> Option<String> {
@@ -231,7 +240,8 @@ async fn auth_middleware(
         "/api/login" | "/api/setup" | "/api/me" | "/api/logout"
     );
     let needs = !is_login_ep && needs_identity(&method, &path);
-    if !needs && !is_login_ep && path != "/api/me" {
+    let ctx = needs || is_login_ep || path == "/api/me" || path.starts_with("/api/");
+    if !ctx {
         return next.run(req).await;
     }
 
@@ -264,25 +274,133 @@ async fn auth_middleware(
                 username: u.username,
                 role: u.role,
                 ip: ip.clone(),
+                user_id: Some(u.id),
+                scoped: false,
+                rosters: Vec::new(),
             });
         }
     }
     if ident.is_none() {
         if let Some(tok) = admin_token_from(&req) {
             if !legacy.trim().is_empty() && tok == legacy.trim() {
-                ident = Some(Identity {
-                    username: "token".to_string(),
-                    role: "admin".to_string(),
-                    ip: ip.clone(),
-                });
+                ident = Some(Identity::new(
+                    "token".to_string(),
+                    "admin".to_string(),
+                    ip.clone(),
+                ));
             }
         }
     }
-    let ident = ident.unwrap_or_else(|| Identity {
-        username: String::new(),
-        role: if configured { "viewer" } else { "admin" }.to_string(),
-        ip: ip.clone(),
+    let mut ident = ident.unwrap_or_else(|| {
+        Identity::new(
+            String::new(),
+            if configured { "viewer" } else { "admin" }.to_string(),
+            ip.clone(),
+        )
     });
+
+    if let Some(uid) = ident.user_id {
+        if ident.role != "admin" {
+            let (enabled, rosters) = tokio::task::spawn_blocking(move || {
+                match workday_core::db::connect() {
+                    Ok(c) => {
+                        let v = workday_core::db::get_setting(&c, "roster_scope_enabled");
+                        let on = matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        );
+                        let mut ids = Vec::new();
+                        if on {
+                            if let Ok(mut st) = c.prepare(
+                                "SELECT roster_id FROM user_rosters WHERE user_id=?1 ORDER BY roster_id",
+                            ) {
+                                if let Ok(it) = st.query_map(params![uid], |r| r.get::<_, i64>(0)) {
+                                    ids = it.flatten().collect();
+                                }
+                            }
+                        }
+                        (on, ids)
+                    }
+                    Err(_) => (false, Vec::new()),
+                }
+            })
+            .await
+            .unwrap_or((false, Vec::new()));
+            ident.scoped = enabled;
+            ident.rosters = rosters;
+        }
+    }
+
+    if ident.scoped {
+        let denied = [
+            "/api/stats",
+            "/api/reports",
+            "/api/selfcheck",
+            "/api/audit",
+            "/api/backup",
+            "/api/export",
+            "/api/scenario",
+            "/api/scenarios",
+            "/api/ics/token",
+            "/api/calendar",
+            "/api/settings",
+            "/api/users",
+            "/api/attendance",
+            "/api/cover",
+        ]
+        .iter()
+        .any(|pfx| path.starts_with(pfx));
+        if denied {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                &serde_json::json!({
+                    "error": "按名单授权模式下，该功能仅管理员可用", "code": "forbidden"
+                }),
+            );
+        }
+        let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        if segs.len() >= 3 {
+            let kind = segs[1].to_string();
+            if let Ok(id) = segs[2].parse::<i64>() {
+                let rosters = ident.rosters.clone();
+                let ok = tokio::task::spawn_blocking(move || {
+                    let c = match workday_core::db::connect() {
+                        Ok(c) => c,
+                        Err(_) => return false,
+                    };
+                    let rid: Option<i64> = match kind.as_str() {
+                        "tasks" => c
+                            .query_row("SELECT roster_id FROM tasks WHERE id=?1", params![id], |r| r.get(0))
+                            .ok(),
+                        "rosters" => Some(id),
+                        "persons" => c
+                            .query_row("SELECT roster_id FROM persons WHERE id=?1", params![id], |r| r.get(0))
+                            .ok(),
+                        "periods" => c
+                            .query_row(
+                                "SELECT t.roster_id FROM staffing_periods sp JOIN tasks t ON t.id=sp.task_id WHERE sp.id=?1",
+                                params![id],
+                                |r| r.get(0),
+                            )
+                            .ok(),
+                        _ => Some(id),
+                    };
+                    match rid {
+                        Some(r) => rosters.contains(&r),
+                        None => false,
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                if !ok {
+                    return json_response(
+                        StatusCode::FORBIDDEN,
+                        &serde_json::json!({ "error": "无权访问该名单的数据", "code": "forbidden" }),
+                    );
+                }
+            }
+        }
+    }
 
     if needs {
         if configured && ident.username.is_empty() {
@@ -516,6 +634,23 @@ fn json_response(status: StatusCode, v: &Value) -> Response {
         .unwrap()
 }
 
+fn scope_filter(v: Value, ident: &Identity, key: &str) -> h::Res {
+    if !ident.scoped {
+        return Ok(v);
+    }
+    let arr = v.as_array().cloned().unwrap_or_default();
+    Ok(Value::Array(
+        arr.into_iter()
+            .filter(|x| {
+                x.get(key)
+                    .and_then(|y| y.as_i64())
+                    .map(|id| ident.rosters.contains(&id))
+                    .unwrap_or(false)
+            })
+            .collect(),
+    ))
+}
+
 async fn with_conn<T>(f: T) -> Response
 where
     T: FnOnce(&Connection) -> h::Res + Send + 'static,
@@ -538,6 +673,56 @@ where
     .await;
     match out {
         Ok(Ok(v)) => json_response(StatusCode::OK, &v),
+        Ok(Err((code, msg))) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
+            json_response(status, &serde_json::json!({ "error": msg }))
+        }
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+async fn with_conn_logged<F>(action: &'static str, label: String, f: F) -> Response
+where
+    F: FnOnce(&Connection) -> h::Res + Send + 'static,
+{
+    let out = tokio::task::spawn_blocking(move || -> Result<(Value, Option<i64>), (u16, String)> {
+        let conn = pool().acquire().map_err(|e| (500u16, e.to_string()))?;
+        conn.execute_batch("BEGIN").map_err(|e| (500u16, e.to_string()))?;
+        let res = f(&conn);
+        match res {
+            Ok(v) => {
+                let aid = workday_core::audit::record(
+                    &conn,
+                    action,
+                    &label,
+                    &serde_json::json!({ "tables": [] }),
+                )
+                .ok();
+                conn.execute_batch("COMMIT").map_err(|e| (500u16, e.to_string()))?;
+                pool().release(conn);
+                Ok((v, aid))
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                pool().release(conn);
+                Err(e)
+            }
+        }
+    })
+    .await;
+    match out {
+        Ok(Ok((v, aid))) => {
+            let mut r = json_response(StatusCode::OK, &v);
+            if let Some(id) = aid {
+                if let Ok(hv) = axum::http::HeaderValue::from_str(&id.to_string()) {
+                    r.headers_mut().insert("x-audit-id", hv);
+                }
+            }
+            r
+        }
         Ok(Err((code, msg))) => {
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
             json_response(status, &serde_json::json!({ "error": msg }))
@@ -727,6 +912,8 @@ async fn login(Extension(ident): Extension<Identity>, axum::Json(b): axum::Json<
             &serde_json::json!({ "error": "登录尝试过多，请 5 分钟后再试" }),
         );
     }
+    let audit_user = username.trim().to_string();
+    let audit_ip = ident.ip.clone();
     let out = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let c = workday_core::db::connect().map_err(|e| e.to_string())?;
         let u = workday_core::auth::verify_login(&c, username.trim(), &password)
@@ -740,10 +927,44 @@ async fn login(Extension(ident): Extension<Identity>, axum::Json(b): axum::Json<
     match out {
         Ok(Ok(v)) => {
             reset_fail(&ident.ip);
+            {
+                let u = audit_user.clone();
+                let ip = audit_ip.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(c) = workday_core::db::connect() {
+                        let _ = workday_core::audit::record_as(
+                            &c,
+                            "登录",
+                            &format!("用户 {} 登录", u),
+                            &serde_json::json!({"tables":[]}),
+                            &u,
+                            &ip,
+                        );
+                    }
+                })
+                .await;
+            }
             json_response(StatusCode::OK, &v)
         }
         Ok(Err(e)) => {
             note_fail(&ident.ip);
+            {
+                let u = audit_user.clone();
+                let ip = audit_ip.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(c) = workday_core::db::connect() {
+                        let _ = workday_core::audit::record_as(
+                            &c,
+                            "登录失败",
+                            &format!("用户 {} 登录失败", u),
+                            &serde_json::json!({"tables":[]}),
+                            &u,
+                            &ip,
+                        );
+                    }
+                })
+                .await;
+            }
             json_response(
                 StatusCode::UNAUTHORIZED,
                 &serde_json::json!({ "error": e, "code": "bad_credentials" }),
@@ -798,7 +1019,29 @@ async fn setup(Extension(ident): Extension<Identity>, axum::Json(b): axum::Json<
     }
 }
 
-async fn logout(headers: axum::http::HeaderMap) -> Response {
+async fn logout(
+    Extension(ident): Extension<Identity>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let actor = if ident.username.is_empty() {
+        "anonymous".to_string()
+    } else {
+        ident.username.clone()
+    };
+    let ip = ident.ip.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(c) = workday_core::db::connect() {
+            let _ = workday_core::audit::record_as(
+                &c,
+                "退出登录",
+                &format!("用户 {} 退出", actor),
+                &serde_json::json!({"tables":[]}),
+                &actor,
+                &ip,
+            );
+        }
+    })
+    .await;
     if let Some(tok) = session_from_headers(&headers) {
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(c) = workday_core::db::connect() {
@@ -853,7 +1096,8 @@ async fn users_create(axum::Json(b): axum::Json<Value>) -> Response {
         let r = sarg(&b, "role");
         if r.is_empty() { "scheduler".to_string() } else { r }
     };
-    with_conn(move |c| {
+    let label = format!("新增用户：{}（{}）", u, r);
+    with_conn_logged("新增用户", label, move |c| {
         workday_core::auth::create_user(c, &u, &p, &r)
             .map(|id| serde_json::json!({ "id": id }))
             .map_err(|e| (400u16, e))
@@ -865,22 +1109,30 @@ async fn users_update(AxPath(id): AxPath<i64>, axum::Json(b): axum::Json<Value>)
     let role = b.get("role").and_then(|x| x.as_str()).map(|s| s.to_string());
     let active = b.get("active").and_then(|x| x.as_bool());
     let pw = b.get("password").and_then(|x| x.as_str()).map(|s| s.to_string());
-    with_conn(move |c| {
-        workday_core::auth::update_user(
-            c,
-            id,
-            role.as_deref(),
-            active,
-            pw.as_deref(),
-        )
-        .map(|_| serde_json::json!({ "ok": true }))
-        .map_err(|e| (400u16, e))
+    let rosters = b.get("rosters").and_then(|x| x.as_array()).map(|a| {
+        a.iter().filter_map(|v| v.as_i64()).collect::<Vec<i64>>()
+    });
+    let label = format!(
+        "修改用户 #{}（角色={:?} 启用={:?}{}{}）",
+        id,
+        role,
+        active,
+        if pw.is_some() { " 重置密码" } else { "" },
+        rosters.as_ref().map(|r| format!(" 名单={:?}", r)).unwrap_or_default()
+    );
+    with_conn_logged("修改用户", label, move |c| {
+        workday_core::auth::update_user(c, id, role.as_deref(), active, pw.as_deref())
+            .map_err(|e| (400u16, e))?;
+        if let Some(rs) = rosters {
+            workday_core::auth::set_user_rosters(c, id, &rs).map_err(|e| (400u16, e))?;
+        }
+        Ok(serde_json::json!({ "ok": true }))
     })
     .await
 }
 
 async fn users_delete(AxPath(id): AxPath<i64>) -> Response {
-    with_conn(move |c| {
+    with_conn_logged("停用用户", format!("停用用户 #{}", id), move |c| {
         workday_core::auth::delete_user(c, id)
             .map(|_| serde_json::json!({ "ok": true }))
             .map_err(|e| (400u16, e))
@@ -1032,8 +1284,12 @@ async fn monthly_report_ep(Query(q): Q) -> Response {
     }
 }
 
-async fn all_persons_get() -> Response {
-    with_conn(|c| Ok(workday_core::handlers::all_persons(c))).await
+async fn all_persons_get(Extension(ident): Extension<Identity>) -> Response {
+    with_conn(move |c| {
+        let v = workday_core::handlers::all_persons(c);
+        scope_filter(v, &ident, "roster_id")
+    })
+    .await
 }
 
 async fn requests_get(Query(q): Q) -> Response {
@@ -1147,8 +1403,12 @@ async fn categories_put(AxPath(id): AxPath<i64>, axum::Json(b): axum::Json<Value
     with_conn_audit("修改类别", label, &["categories"], move |c| h::put_categories(c, id, &b)).await
 }
 
-async fn rosters_get() -> Response {
-    with_conn(h::get_rosters).await
+async fn rosters_get(Extension(ident): Extension<Identity>) -> Response {
+    with_conn(move |c| {
+        let v = h::get_rosters(c)?;
+        scope_filter(v, &ident, "id")
+    })
+    .await
 }
 async fn rosters_post(axum::Json(b): axum::Json<Value>) -> Response {
     let label = format!("新增名单：{}", sarg(&b, "name"));
@@ -1355,10 +1615,9 @@ async fn scenario_history_get(Query(q): Q) -> Response {
 }
 
 async fn scenario_revert() -> Response {
-    with_conn_audit(
+    with_conn_logged(
         "撤销场景应用",
         "恢复上次场景应用前的设置与排班表".to_string(),
-        &["tasks"],
         |c| h::revert_scenario(c),
     )
     .await
@@ -1367,6 +1626,34 @@ async fn scenario_revert() -> Response {
 async fn webhook_logs_get(Query(q): Q) -> Response {
     let limit = arg_i(&q, "limit").unwrap_or(10);
     with_conn(move |c| h::webhook_logs(c, limit)).await
+}
+
+async fn backup_verify() -> Response {
+    let r = tokio::task::spawn_blocking(|| {
+        let dir = workday_core::backup::backup_dir();
+        let local = workday_core::backup::verify(&dir);
+        let mirror = workday_core::db::connect()
+            .ok()
+            .map(|c| workday_core::db::get_setting(&c, "backup_mirror_dir"))
+            .unwrap_or_default();
+        let m = if mirror.trim().is_empty() {
+            Vec::new()
+        } else {
+            workday_core::backup::verify(std::path::Path::new(mirror.trim()))
+        };
+        (local, m, mirror)
+    })
+    .await;
+    match r {
+        Ok((local, mirror, dir)) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "local": local, "mirror": mirror, "mirror_dir": dir }),
+        ),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
 }
 
 async fn backup_run() -> Response {
@@ -1438,8 +1725,12 @@ async fn persons_restore(AxPath(id): AxPath<i64>) -> Response {
     with_conn_audit("恢复人员", format!("恢复人员 #{}", id), &["persons"], move |c| h::restore_persons(c, id)).await
 }
 
-async fn tasks_get() -> Response {
-    with_conn(h::get_tasks).await
+async fn tasks_get(Extension(ident): Extension<Identity>) -> Response {
+    with_conn(move |c| {
+        let v = h::get_tasks(c)?;
+        scope_filter(v, &ident, "roster_id")
+    })
+    .await
 }
 async fn tasks_post(axum::Json(b): axum::Json<Value>) -> Response {
     let label = format!("新增排班表：{}", sarg(&b, "name"));
@@ -1557,7 +1848,21 @@ async fn settings_get() -> Response {
     with_conn(h::get_settings).await
 }
 async fn settings_put(axum::Json(b): axum::Json<Value>) -> Response {
-    with_conn(move |c| h::put_settings(c, &b)).await
+    let keys: Vec<String> = b
+        .as_object()
+        .map(|o| {
+            o.keys()
+                .filter(|k| k.as_str() != "admin_token")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let label = if keys.is_empty() {
+        "修改管理员口令".to_string()
+    } else {
+        format!("修改设置：{}", keys.join("、"))
+    };
+    with_conn_logged("修改设置", label, move |c| h::put_settings(c, &b)).await
 }
 
 async fn cover_suggest(Query(q): Q) -> Response {
@@ -1647,7 +1952,7 @@ async fn scenario_del(AxPath(id): AxPath<i64>) -> Response {
 
 async fn scenario_apply(axum::Json(b): axum::Json<Value>) -> Response {
     let label = format!("场景：{}", sarg(&b, "scenario"));
-    with_conn_audit("应用排班场景", label, &["tasks"], move |c| h::apply_scenario(c, &b)).await
+    with_conn_logged("应用场景", label, move |c| h::apply_scenario(c, &b)).await
 }
 
 async fn calendar_get(Query(q): Q) -> Response {
@@ -2023,6 +2328,7 @@ pub async fn serve(host: &str, port: u16, static_dir: std::path::PathBuf) -> Res
         .route("/api/scenario/history", get(scenario_history_get))
         .route("/api/scenario/revert", post(scenario_revert))
         .route("/api/backup/run", post(backup_run))
+        .route("/api/backup/verify", post(backup_verify))
         .route("/api/backups", get(backups_list))
         .route("/api/backups/:name", get(backup_file))
         .route("/api/webhook/test", post(webhook_test))

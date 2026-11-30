@@ -1344,6 +1344,17 @@ async fn request_cancel(AxPath(id): AxPath<i64>, Extension(ident): Extension<Ide
     with_conn(move |c| workday_core::requests::cancel(c, id, &actor)).await
 }
 
+async fn request_revoke(AxPath(id): AxPath<i64>, Extension(ident): Extension<Identity>) -> Response {
+    let actor = ident.username.clone();
+    with_conn_audit(
+        "撤销审批",
+        format!("撤销已通过申请 #{}", id),
+        &["schedules", "attendance"],
+        move |c| workday_core::requests::revoke(c, id, &actor),
+    )
+    .await
+}
+
 async fn healthz() -> Response {
     let ok = tokio::task::spawn_blocking(|| {
         workday_core::db::connect()
@@ -2290,6 +2301,7 @@ pub async fn serve(host: &str, port: u16, static_dir: std::path::PathBuf) -> Res
         .route("/api/requests/:id/approve", post(request_approve))
         .route("/api/requests/:id/reject", post(request_reject))
         .route("/api/requests/:id/cancel", post(request_cancel))
+        .route("/api/requests/:id/revoke", post(request_revoke))
         .route("/api/persons/:id", put(persons_put).delete(persons_del))
         .route("/api/persons/:id/restore", post(persons_restore))
         .route("/api/tasks", get(tasks_get).post(tasks_post))

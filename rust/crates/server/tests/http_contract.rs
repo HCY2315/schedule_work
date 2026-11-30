@@ -451,7 +451,17 @@ fn http_contract_end_to_end() {
         None,
     );
     assert_eq!(c, 200, "ICS 应可访问");
-    println!("  申请/报表/ICS 权限: OK");
+    let (c, _) = call(
+        &base, "POST", &format!("/api/requests/{}/revoke", req_id),
+        Some(&json!({})), Some(&sch), None,
+    );
+    assert_eq!(c, 200, "撤销已通过申请");
+    let (c, _) = call(
+        &base, "POST", &format!("/api/requests/{}/revoke", req_id),
+        Some(&json!({})), Some(&sch), None,
+    );
+    assert_eq!(c, 400, "重复撤销应失败");
+    println!("  申请/报表/ICS/撤销权限: OK");
 
     // 7.6) 按名单授权
     let (_, ra) = call(&base, "POST", "/api/rosters", Some(&json!({ "name": "A部门" })), Some(&adm), None);

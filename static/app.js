@@ -3100,9 +3100,9 @@ function attGotoToday() {
   state.attendanceDate = today();
   renderAttendance();
 }
-const REQ_STATUS = { pending: '待审批', approved: '已通过', rejected: '已拒绝', cancelled: '已撤销' };
+const REQ_STATUS = { pending: '待审批', approved: '已通过', rejected: '已拒绝', cancelled: '已撤销', revoked: '已撤销通过' };
 function reqStatusTag(st) {
-  const color = { pending: '#b45309', approved: '#2e7d32', rejected: '#c62828', cancelled: '#777' }[st] || '#555';
+  const color = { pending: '#b45309', approved: '#2e7d32', rejected: '#c62828', cancelled: '#777', revoked: '#777' }[st] || '#555';
   return '<span style="color:' + color + '">' + esc(REQ_STATUS[st] || st) + '</span>';
 }
 function renderRequests() {
@@ -3112,7 +3112,7 @@ function renderRequests() {
   el.innerHTML = '<div class="toolbar"><h3>请假与换班</h3>' +
     '<select id="req-status" onchange="loadRequests()">' +
     '<option value="pending">待审批</option><option value="">全部</option>' +
-    '<option value="approved">已通过</option><option value="rejected">已拒绝</option></select>' +
+    '<option value="approved">已通过</option><option value="rejected">已拒绝</option><option value="revoked">已撤销通过</option></select>' +
     '<span class="spacer"></span>' +
     '<button class="btn primary" onclick="openRequestModal()">+ 新建申请</button></div>' +
     '<div id="req-body"><div class="card muted">加载中…</div></div>';
@@ -3140,6 +3140,8 @@ async function loadRequests() {
           ops.push('<a class="link" href="javascript:void 0" onclick="cancelRequest(' + x.id + ')">撤销</a>');
         } else if (x.status === 'pending') {
           ops.push('<span class="muted">待管理员审批</span>');
+        } else if (x.status === 'approved' && canReview) {
+          ops.push('<a class="link" href="javascript:void 0" style="color:#c62828" onclick="revokeRequest(' + x.id + ')">撤销通过</a>');
         }
         return '<tr><td>' + esc(x.created_at) + '</td><td>' + (x.kind === 'leave' ? '请假' : '换班') + '</td>' +
           '<td>' + esc(x.person_name) + '</td><td>' + esc(x.date) + '</td><td>' + esc(detail) + '</td>' +
@@ -3161,13 +3163,12 @@ async function openRequestModal() {
     '<div class="form-row"><label style="min-width:80px">类型</label>' +
     '<select id="rq-kind" onchange="toggleReqKind()"><option value="leave">请假</option><option value="swap">换班</option></select></div>' +
     '<div class="form-row"><label style="min-width:80px">人员</label><select id="rq-person">' + popts + '</select></div>' +
-    '<div class="form-row"><label style="min-width:80px">日期</label><input type="date" id="rq-date"></div>' +
+    '<div class="form-row"><label style="min-width:80px">日期</label><input type="date" id="rq-date" value="' + today() + '"></div>' +
     '<div class="form-row" id="rq-leave-row"><label style="min-width:80px">假别</label><select id="rq-att">' + kopts + '</select></div>' +
     '<div class="form-row" id="rq-swap-row" style="display:none"><label style="min-width:80px">换班对象</label><select id="rq-target">' + popts + '</select></div>' +
     '<div class="form-row"><label style="min-width:80px">原因</label><input id="rq-reason" style="min-width:260px" placeholder="选填"></div>' +
     '<div class="m-foot"><button class="btn" onclick="closeModal()">取消</button>' +
     '<button class="btn primary" onclick="submitRequest()">提交</button></div>');
-  setTimeout(function () { const d = $('#rq-date'); if (d) d.value = today(); }, 30);
 }
 function toggleReqKind() {
   const k = ($('#rq-kind') || {}).value;
@@ -3194,21 +3195,70 @@ async function submitRequest() {
     renderRequests();
   } catch (e) { toast(e.message, true); }
 }
+function coverCandidateOptions(cands) {
+  if (!cands || !cands.length) return '<option value="">无推荐人选</option>';
+  return '<option value="">请选择…</option>' + cands.map(function (c) {
+    let tag = '';
+    if (!c.eligible) tag = c.busy ? ' ⚠时段冲突' : (c.risky ? ' ⚠需轮动' : ' ⚠不可用');
+    return '<option value="' + c.person_id + '">' + esc(c.name) + (c.code ? '（' + esc(c.code) + '）' : '') + tag + '</option>';
+  }).join('');
+}
 async function approveRequest(id) {
   try {
     const r = await post('/api/requests/' + id + '/approve', {});
-    if (r.needs_cover && r.needs_cover.length) {
-      openModal('已通过：需要顶班',
-        '<div class="muted">该人员以下班次需要安排顶班：</div>' +
-        '<div class="card" style="margin-top:10px"><table class="mini"><thead><tr><th>日期</th><th>任务</th><th>时段</th><th>岗位</th></tr></thead><tbody>' +
-        r.needs_cover.map(function (x) {
-          return '<tr><td>' + esc(x.date || '') + '</td><td>' + esc(x.task_name) + '</td><td>' + esc(x.start + '-' + x.end) + '</td><td>' + esc(x.position_name) + '</td></tr>';
+    state.coverNeeds = r.needs_cover || [];
+    if (state.coverNeeds.length) {
+      openModal('已通过：安排顶班',
+        '<div class="muted">该人员以下班次需要顶班，可直接选人安排，或到考勤页手动处理。</div>' +
+        '<div class="card" style="margin-top:10px"><table class="mini"><thead><tr><th>日期</th><th>任务</th><th>时段</th><th>岗位</th><th>顶班人员</th><th>操作</th></tr></thead><tbody>' +
+        state.coverNeeds.map(function (x, i) {
+          return '<tr id="rqrow-' + i + '"><td>' + esc(x.date || '') + '</td><td>' + esc(x.task_name) + '</td>' +
+            '<td>' + esc(x.start + '-' + x.end) + '</td><td>' + esc(x.position_name) + '</td>' +
+            '<td><select id="rqc-' + i + '" style="min-width:150px">' + coverCandidateOptions(x.candidates) + '</select></td>' +
+            '<td><button class="btn primary small" id="rqcb-' + i + '" onclick="applyCoverFromRequest(' + i + ')">安排</button> ' +
+            '<a class="link" href="javascript:void 0" onclick="goCoverFromRequest(' + i + ')">去考勤页</a></td></tr>';
         }).join('') + '</tbody></table></div>' +
-        '<div class="muted" style="margin-top:8px">可到「考勤与顶班」页安排顶班。</div>' +
-        '<div class="m-foot"><button class="btn primary" onclick="closeModal()">知道了</button></div>');
+        '<div class="m-foot"><button class="btn" onclick="closeModal()">关闭</button></div>',
+        { wide: true });
     } else {
       toast('已通过');
     }
+    loadRequests();
+  } catch (e) { toast(e.message, true); }
+}
+async function applyCoverFromRequest(i) {
+  const x = (state.coverNeeds || [])[i];
+  const sel = $('#rqc-' + i);
+  if (!x || !sel || !sel.value) { toast('请选择顶班人员', true); return; }
+  const pid = Number(sel.value);
+  try {
+    await post('/api/cover', { task_id: x.task_id, date: x.date, position_id: x.position_id, person_id: pid });
+    sel.disabled = true;
+    const btn = $('#rqcb-' + i);
+    if (btn) { btn.disabled = true; btn.textContent = '已安排'; }
+    toast('已安排顶班：' + (sel.options[sel.selectedIndex] || {}).text);
+  } catch (e) { toast(e.message, true); }
+}
+function goCoverFromRequest(i) {
+  const x = (state.coverNeeds || [])[i];
+  if (!x) return;
+  state.attendanceDate = x.date;
+  state.attClosed = {};
+  closeModal();
+  renderTab('attendance');
+  setTimeout(function () {
+    const el = document.getElementById('attg-' + x.task_id + '-' + x.position_id);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center' });
+    el.style.outline = '2px solid #e8a33d';
+    setTimeout(function () { el.style.outline = ''; }, 2500);
+  }, 700);
+}
+async function revokeRequest(id) {
+  if (!confirm('撤销这条已通过的申请？将回滚考勤/换班；已有顶班时需先撤销顶班。')) return;
+  try {
+    await post('/api/requests/' + id + '/revoke', {});
+    toast('已撤销并回滚');
     loadRequests();
   } catch (e) { toast(e.message, true); }
 }
@@ -3308,7 +3358,7 @@ async function loadAttendance() {
         sl.groups.forEach(function (g) {
           const eff = g.covers.length ? g.covers[g.covers.length - 1] : g.base;
           const effAbsent = eff && isAbsentKind(eff.kind);
-          h += '<div class="att-group' + (effAbsent ? ' abnormal' : '') + '">';
+          h += '<div class="att-group' + (effAbsent ? ' abnormal' : '') + '" id="attg-' + g.task_id + '-' + g.position_id + '">';
           let first = true;
           if (g.base) { h += attRowHTML(g, 'base', g.base, editedPids, first); first = false; }
           g.covers.forEach(function (c) { h += attRowHTML(g, 'cover', c, editedPids, first); first = false; });

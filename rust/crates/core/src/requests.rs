@@ -176,6 +176,13 @@ pub fn review(conn: &Connection, id: i64, approve: bool, note: &str, actor: &str
             }
         } else {
             let other = target.ok_or_else(|| bad("换班申请缺少对象"))?;
+            let kinds = crate::scheduler::Kinds::load(conn);
+            for (pid, who) in [(person_id, "申请人"), (other, "换班对象")] {
+                let k = crate::scheduler::attendance_kind(conn, pid, &date).map_err(s500)?;
+                if kinds.absent(k.as_deref()) {
+                    return Err(bad(&format!("{}当天已登记不在岗，请先处理考勤", who)));
+                }
+            }
             // 有顶班关系时不自动换班
             let covers: i64 = conn
                 .query_row(
@@ -228,6 +235,16 @@ pub fn review(conn: &Connection, id: i64, approve: bool, note: &str, actor: &str
             }
         }
     }
+    for item in needs_cover.iter_mut() {
+        let tid = item["task_id"].as_i64().unwrap_or(0);
+        let pos = item["position_id"].as_i64().unwrap_or(0);
+        let cands = crate::scheduler::suggest_covers(conn, tid, &date, pos, Some(3))
+            .unwrap_or_default();
+        if let Some(o) = item.as_object_mut() {
+            o.insert("date".to_string(), json!(date));
+            o.insert("candidates".to_string(), json!(cands));
+        }
+    }
     conn.execute(
         "UPDATE requests SET status=?1, reviewed_by=?2, reviewed_at=?3, review_note=?4 WHERE id=?5",
         params![
@@ -244,6 +261,116 @@ pub fn review(conn: &Connection, id: i64, approve: bool, note: &str, actor: &str
         "status": if approve { "approved" } else { "rejected" },
         "needs_cover": needs_cover,
     }))
+}
+
+pub fn revoke(conn: &Connection, id: i64, actor: &str) -> RRes {
+    let row = conn
+        .query_row(
+            "SELECT kind, person_id, target_person_id, date, att_kind, status FROM requests WHERE id=?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .map_err(|_| (404u16, "申请不存在".to_string()))?;
+    let (kind, person_id, target, date, att_kind, status) = row;
+    if status != "approved" {
+        return Err(bad("只能撤销已通过的申请"));
+    }
+    if kind == "leave" {
+        let covers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schedules WHERE date=?1 AND cover_of=?2",
+                params![date, person_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if covers > 0 {
+            return Err(bad("该申请已有顶班安排，请先撤销顶班"));
+        }
+        let cur: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM attendance WHERE person_id=?1 AND date=?2",
+                params![person_id, date],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(k) = cur {
+            if k != att_kind {
+                return Err(bad("考勤已被修改，无法自动撤销，请手工处理"));
+            }
+            conn.execute(
+                "DELETE FROM attendance WHERE person_id=?1 AND date=?2",
+                params![person_id, date],
+            )
+            .map_err(s500)?;
+        }
+    } else {
+        let other = target.ok_or_else(|| bad("换班申请缺少对象"))?;
+        let covers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schedules WHERE date=?1 AND \
+                 ((person_id IN (?2,?3) AND cover_of IS NOT NULL) OR cover_of IN (?2,?3))",
+                params![date, person_id, other],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if covers > 0 {
+            return Err(bad("该日期存在顶班关系，请先撤销顶班"));
+        }
+        let rows: Vec<(i64, i64, i64, i64)> = {
+            let mut st = conn
+                .prepare(
+                    "SELECT task_id, slot_id, position_id, person_id FROM schedules \
+                     WHERE date=?1 AND person_id IN (?2,?3) AND cover_of IS NULL",
+                )
+                .map_err(s500)?;
+            let it = st
+                .query_map(params![date, person_id, other], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(s500)?;
+            let mut v = Vec::new();
+            for x in it {
+                v.push(x.map_err(s500)?);
+            }
+            v
+        };
+        let has_a = rows.iter().any(|r| r.3 == person_id);
+        let has_b = rows.iter().any(|r| r.3 == other);
+        if !has_a || !has_b {
+            return Err(bad("排班已变化，无法自动撤销，请手工调整"));
+        }
+        conn.execute(
+            "DELETE FROM schedules WHERE date=?1 AND person_id IN (?2,?3) AND cover_of IS NULL",
+            params![date, person_id, other],
+        )
+        .map_err(s500)?;
+        for (tid, sid, pos, pid) in &rows {
+            let new_pid = if *pid == person_id { other } else { person_id };
+            crate::scheduler::insert_schedule(conn, *tid, &date, *sid, *pos, new_pid, None)
+                .map_err(s500)?;
+        }
+    }
+    conn.execute(
+        "UPDATE requests SET status='revoked', reviewed_by=?1, reviewed_at=?2, \
+         review_note=TRIM(COALESCE(review_note,'') || ' [已撤销]') WHERE id=?3",
+        params![actor, now(), id],
+    )
+    .map_err(s500)?;
+    Ok(json!({ "ok": true, "status": "revoked" }))
 }
 
 pub fn cancel(conn: &Connection, id: i64, actor: &str) -> RRes {

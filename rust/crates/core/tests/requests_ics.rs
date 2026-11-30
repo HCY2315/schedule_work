@@ -53,7 +53,10 @@ fn leave_flow_writes_attendance_and_cover_list() {
     let id = r["id"].as_i64().unwrap();
     let out = requests::review(&c, id, true, "同意", "admin").unwrap();
     assert_eq!(out["status"], "approved");
-    assert_eq!(out["needs_cover"].as_array().unwrap().len(), 1);
+    let need = out["needs_cover"].as_array().unwrap();
+    assert_eq!(need.len(), 1);
+    assert_eq!(need[0]["date"], "2026-12-01");
+    assert!(need[0]["candidates"].as_array().map(|a| a.iter().any(|x| x["person_id"] == 2)).unwrap_or(false));
     let (kind, reason): (String, String) = c
         .query_row(
             "SELECT kind, reason FROM attendance WHERE person_id=1 AND date='2026-12-01'",
@@ -105,6 +108,99 @@ fn swap_flow_swaps_schedules() {
     )
     .is_err());
     println!("  换班审批: OK");
+}
+
+#[test]
+fn revoke_leave_and_swap_rolls_back() {
+    let c = mem();
+    base(&c);
+    c.execute(
+        "INSERT INTO schedules(task_id,date,slot_id,position_id,person_id) VALUES(1,'2026-12-05',1,1,1)",
+        [],
+    )
+    .unwrap();
+    let r = requests::create(
+        &c,
+        &json!({"kind":"leave","person_id":1,"date":"2026-12-05","att_kind":"a"}),
+        "sched",
+    )
+    .unwrap();
+    let id = r["id"].as_i64().unwrap();
+    requests::review(&c, id, true, "", "admin").unwrap();
+    let rv = requests::revoke(&c, id, "admin").unwrap();
+    assert_eq!(rv["status"], "revoked");
+    let n: i64 = c
+        .query_row("SELECT COUNT(*) FROM attendance WHERE person_id=1 AND date='2026-12-05'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0, "撤销请假应删除考勤");
+
+    c.execute(
+        "INSERT INTO schedules(task_id,date,slot_id,position_id,person_id) VALUES(1,'2026-12-06',1,1,1)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO schedules(task_id,date,slot_id,position_id,person_id) VALUES(1,'2026-12-06',2,2,2)",
+        [],
+    )
+    .unwrap();
+    let r2 = requests::create(
+        &c,
+        &json!({"kind":"swap","person_id":1,"target_person_id":2,"date":"2026-12-06"}),
+        "sched",
+    )
+    .unwrap();
+    let id2 = r2["id"].as_i64().unwrap();
+    requests::review(&c, id2, true, "", "admin").unwrap();
+    let rv2 = requests::revoke(&c, id2, "admin").unwrap();
+    assert_eq!(rv2["status"], "revoked");
+    let rows: Vec<(i64, i64)> = c
+        .prepare("SELECT person_id, position_id FROM schedules WHERE date='2026-12-06' ORDER BY position_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(rows, vec![(1, 1), (2, 2)], "撤销换班应换回");
+    println!("  撤销审批回滚: OK");
+}
+
+#[test]
+fn revoke_blocked_by_cover_and_swap_rejects_absent() {
+    let c = mem();
+    base(&c);
+    c.execute(
+        "INSERT INTO schedules(task_id,date,slot_id,position_id,person_id) VALUES(1,'2026-12-07',1,1,1)",
+        [],
+    )
+    .unwrap();
+    let r = requests::create(
+        &c,
+        &json!({"kind":"leave","person_id":1,"date":"2026-12-07","att_kind":"a"}),
+        "sched",
+    )
+    .unwrap();
+    let id = r["id"].as_i64().unwrap();
+    requests::review(&c, id, true, "", "admin").unwrap();
+    workday_core::scheduler::apply_cover(&c, 1, "2026-12-07", 1, 2).unwrap();
+    assert!(requests::revoke(&c, id, "admin").is_err(), "已有顶班时应拒绝撤销");
+
+    c.execute(
+        "INSERT INTO attendance(person_id,date,kind) VALUES(2,'2026-12-08','a')",
+        [],
+    )
+    .unwrap();
+    let r2 = requests::create(
+        &c,
+        &json!({"kind":"swap","person_id":1,"target_person_id":2,"date":"2026-12-08"}),
+        "sched",
+    )
+    .unwrap();
+    assert!(
+        requests::review(&c, r2["id"].as_i64().unwrap(), true, "", "admin").is_err(),
+        "对方当天不在岗时不应自动换班"
+    );
+    println!("  撤销保护/换班不在岗校验: OK");
 }
 
 #[test]
